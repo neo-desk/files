@@ -2,7 +2,7 @@
 
 Browse folders with places, breadcrumbs, back and forward, search, sortable columns and hidden files. Three views: list, compact list, and a grid with picture thumbnails. Double-click or Enter opens with the default app. New folder, rename and Move to Trash (freedesktop.org Trash on Linux), also from a right-click menu. Shift and Command/Ctrl clicks select several entries. Drag entries onto a folder to move them, drop files from other apps to copy them in, and on macOS drag entries out to other apps. Pictures open in Photos and videos in Videos. Folders show how much they hold, added up in the background, and sort by it. The right-click menu also opens a file or folder in NeoCode, shows what is using a folder's space in NeoDisk, copies its path, duplicates it, and shows its Properties: kind, exact size and room on disk, what a folder contains, a picture's dimensions, when it was created, changed and last opened, and who owns it and may do what. Folders can be bookmarked in the sidebar from their right-click menu or by dropping them on the Bookmarks heading. In the grid, videos show a frame of themselves as pictures show a small copy: made by the system's own thumbnailer on macOS for the kinds it reads and by `ffmpeg` for the rest, and kept so each is made once. Each folder is shown the way it was last set, list, compact or grid, and a folder with no view of its own follows the one it is in; that is kept between runs.
 
-Part of [Neo](https://github.com/neo-desk/toolkit), whose toolkit and shared parts it takes at the tag named in `Cargo.toml`.
+Part of [Neo](https://github.com/neo-desk/toolkit), whose toolkit and shared parts it takes at the revision named in `Cargo.toml`.
 
 ```sh
 cargo run                         # run it from here
