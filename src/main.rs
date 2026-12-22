@@ -14,12 +14,16 @@ mod folders;
 mod props;
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
+use neo::frp::Behavior;
 use neo::prelude::*;
-use neo::{Image, Key, KeyEvent, Modifiers, Point, Proxy, Size, WindowGeometry};
+use neo::{Image, Inputs, Key, KeyEvent, Modifiers, Outputs, Point, Proxy, Reactive, Size};
 use neo_desktop::fs::{file_icon, friendly_time, home_dir, human_size, move_to_trash, natural_cmp, open_file, roots, user_dir};
-use neo_desktop::control::{Args, Commands, Control};
+use neo_desktop::control::{Args, Commands, Shape};
+use neo_desktop::live::{Known, KnownExt, Live};
+use neo_desktop::reactive::Shared;
 use neo_desktop::ui::{nav_item, notice, section, split};
 use neo_desktop::Desktop;
 use serde_json::json;
@@ -61,10 +65,12 @@ enum Naming {
     Rename { from: PathBuf, name: String },
 }
 
+/// The folder shown and everything that goes with it: what is in it, the
+/// way back and forward, what is selected, being named or asked about, and
+/// what the workers have found out. Most messages change several of these
+/// at once, and many read or change the folder on disk as they do, so it is
+/// one value changed in place by each message.
 struct Files {
-    desktop: Desktop,
-    /// Its commands, and the keys, rules and hooks of the settings files.
-    control: Control<Msg>,
     dir: PathBuf,
     entries: Vec<Entry>,
     stamp: Option<SystemTime>,
@@ -86,8 +92,6 @@ struct Files {
     status: Option<(Tone, String)>,
     proxy: Option<Proxy<Msg>>,
     view: ViewMode,
-    /// The window's width, to work out how many tiles fit in a row.
-    width: f32,
     thumbs: std::collections::HashMap<PathBuf, Thumb>,
     /// Pictures waiting for the thumbnail worker, tagged with the folder
     /// visit they belong to.
@@ -120,6 +124,12 @@ struct Files {
     /// Raised to bring the selection into view, when it has moved without
     /// being clicked: by the keyboard, or by being asked to show a file.
     reveal: u64,
+    /// The settings files, as they stand: a folder with no view of its own
+    /// is shown as their `view` says for its path, rules and all.
+    settings: Option<Behavior<Rc<Shape>>>,
+    /// What happened, to be said for `neo watch` and hooks: each event's
+    /// name and fields, taken once said.
+    said: Vec<(&'static str, serde_json::Value)>,
 }
 
 /// What is known of how much a folder holds.
@@ -160,7 +170,6 @@ enum Msg {
     /// A drop finished copying or moving.
     Dropped(Result<neo_desktop::fs::Transferred, String>),
     View(ViewMode),
-    Geometry(WindowGeometry),
     /// The worker finished a thumbnail, or found the file is not a picture.
     Thumb(PathBuf, Option<Image>),
     /// A worker finished adding up what a folder holds.
@@ -181,7 +190,6 @@ enum Msg {
     /// Do what a row of the context menu does, for the selection, or for
     /// this folder when nothing is selected.
     Act(Choice),
-    Poll,
     /// The Settings entry and panel every Neo app has.
     Desktop(neo_desktop::DesktopMsg),
 }
@@ -394,8 +402,6 @@ fn dir_stamp(dir: &Path) -> Option<SystemTime> {
 impl Files {
     fn new(dir: PathBuf) -> Self {
         let mut f = Self {
-            desktop: Desktop::load(),
-            control: Control::new(commands()),
             dir: PathBuf::new(),
             entries: vec![],
             stamp: None,
@@ -413,7 +419,6 @@ impl Files {
             status: None,
             proxy: None,
             view: ViewMode::List,
-            width: 1040.0,
             thumbs: Default::default(),
             thumb_queue: None,
             visit: Default::default(),
@@ -427,6 +432,8 @@ impl Files {
             views_file: (!cfg!(test)).then(folders::views_file),
             props: None,
             reveal: 0,
+            settings: None,
+            said: vec![],
         };
         if let Some(file) = &f.bookmarks_file {
             f.bookmarks = folders::load_bookmarks(file);
@@ -457,7 +464,7 @@ impl Files {
                     self.anchor = None;
                     self.query.clear();
                     self.naming = None;
-                    self.control.emit("folder-shown", json!({ "path": dir }));
+                    self.say("folder-shown", json!({ "path": dir }));
                 }
                 self.dir = dir;
                 self.status = None;
@@ -497,7 +504,18 @@ impl Files {
     /// How a folder is to be shown: the way it was last set, or failing
     /// that the way the nearest folder above it was, or as a list.
     fn view_for(&self, dir: &Path) -> ViewMode {
-        dir.ancestors().find_map(|d| self.views.iter().find(|(path, _)| path == d).map(|(_, view)| *view)).unwrap_or(ViewMode::List)
+        let set = || {
+            // The settings' `view`, with the rules that hold of this folder.
+            let known = Known::new().with("path", dir.display().to_string());
+            let view = self.settings.as_ref()?.sample().setting("view", &known)?;
+            ViewMode::from_name(view.as_str()?)
+        };
+        dir.ancestors().find_map(|d| self.views.iter().find(|(path, _)| path == d).map(|(_, view)| *view)).or_else(set).unwrap_or(ViewMode::List)
+    }
+
+    /// Says that `name` happened, with `fields`.
+    fn say(&mut self, name: &'static str, fields: serde_json::Value) {
+        self.said.push((name, fields));
     }
 
     /// Asks for each folder shown to be measured. What was known from an
@@ -598,7 +616,7 @@ impl Files {
         } else if let Err(err) = open_file(&path) {
             self.status = Some((Tone::Bad, format!("Could not open {}: {err}", e.name)));
         } else {
-            self.control.emit("opened", json!({ "path": path }));
+            self.say("opened", json!({ "path": path }));
         }
     }
 
@@ -617,8 +635,8 @@ impl Files {
         match result {
             Ok(path) => {
                 match &naming {
-                    Naming::NewFolder(_) => self.control.emit("folder-created", json!({ "path": path })),
-                    Naming::Rename { from, .. } => self.control.emit("renamed", json!({ "from": from, "path": path })),
+                    Naming::NewFolder(_) => self.say("folder-created", json!({ "path": path })),
+                    Naming::Rename { from, .. } => self.say("renamed", json!({ "from": from, "path": path })),
                 }
                 self.reload();
                 self.select_only(path);
@@ -631,6 +649,95 @@ impl Files {
     }
 }
 
+/// A key no widget took.
+fn keys(k: &KeyEvent) -> Option<Msg> {
+    let cmd = k.modifiers.command();
+    match &k.key {
+        Key::Up if k.modifiers.alt => Some(Msg::Up),
+        Key::Up => Some(Msg::Select(-1)),
+        Key::Down => Some(Msg::Select(1)),
+        Key::Enter => Some(Msg::Open),
+        Key::Backspace if !cmd => Some(Msg::Back),
+        Key::Backspace | Key::Delete => Some(Msg::Trash),
+        Key::Left if k.modifiers.alt => Some(Msg::Back),
+        Key::Right if k.modifiers.alt => Some(Msg::Forward),
+        Key::Character(c) if cmd && c == "a" => Some(Msg::SelectAll),
+        Key::Character(c) if cmd && c == "h" => Some(Msg::Hidden),
+        Key::Character(c) if cmd && c == "n" && k.modifiers.shift => Some(Msg::NewFolder),
+        _ => None,
+    }
+}
+
+/// Files, as it starts: the desktop it is dressed for, and the folder.
+struct FilesApp {
+    desktop: Desktop,
+    files: Files,
+}
+
+/// What a running Files holds, for tests and snapshots to look at.
+#[cfg_attr(not(test), allow(dead_code))]
+struct Running {
+    files: neo::frp::Mut<Files>,
+    width: Behavior<f32>,
+    shared: Shared<Msg>,
+}
+
+impl Reactive for FilesApp {
+    type Message = Msg;
+    type Handle = Running;
+
+    fn build(self, io: Inputs<Msg>) -> (Outputs<Msg>, Running) {
+        let FilesApp { desktop, mut files } = self;
+        let shared = Shared::with(&io, desktop, commands(), io.ui.filter_map(|m| if let Msg::Desktop(d) = m { Some(d) } else { None }));
+        // Its own settings, read again as they change, for the view a
+        // folder is shown in.
+        let live = Live::new("neo-files", &shared.poll);
+        files.settings = Some(live.shape());
+        files.view = files.view_for(&files.dir.clone());
+
+        // The folder, changed by each message, by its workers' answers and
+        // by the settings files being looked at; what happened is said as
+        // it changes.
+        let control = shared.control.clone();
+        let say = move |f: &mut Files| {
+            for (name, fields) in f.said.drain(..) {
+                control.with(|c| c.emit(name, fields));
+            }
+        };
+        let files = neo::frp::Mut::new(files);
+        let (said, said_too, said_also) = (say.clone(), say.clone(), say);
+        files.on(&io.started, move |f, proxy| {
+            f.start(proxy);
+            said(f);
+            true
+        });
+        files.on(&io.ui, move |f, m| {
+            f.update(m);
+            said_too(f);
+            true
+        });
+        // Once the files have been read: a command that could not be run is
+        // known by then.
+        let control = shared.control.clone();
+        files.on(&shared.poll.delay(), move |f, ()| {
+            let (dir, stamp, status) = (f.dir.clone(), f.stamp, f.status.clone());
+            f.poll(control.with(|c| c.take_failure()));
+            said_also(f);
+            f.dir != dir || f.stamp != stamp || f.status != status
+        });
+
+        // How many tiles fit in a row follows the window's width.
+        let width = io.geometry.map(|g| g.frame.w).hold(1040.0);
+        let content = files.map_with(&width, |f, width| f.content(width));
+        let mut out = Outputs::new(shared.with_settings(&content, "Files Settings", Msg::Desktop));
+        out.title = files.map(|f| f.title());
+        out.window = WindowSettings { size: Size::new(1040.0, 680.0), min_size: Some(Size::new(640.0, 400.0)), app_id: Some("org.neo.Files".into()), ..Default::default() };
+        out.on_key = shared.on_key(keys);
+        shared.dress(&mut out, &io, Msg::Desktop);
+        (out, Running { files, width, shared })
+    }
+}
+
 fn valid_name(name: &str) -> std::io::Result<&str> {
     let n = name.trim();
     if n.is_empty() || n == "." || n == ".." || n.contains('/') || n.contains('\0') {
@@ -639,30 +746,15 @@ fn valid_name(name: &str) -> std::io::Result<&str> {
     Ok(n)
 }
 
-impl App for Files {
-    type Message = Msg;
-
+impl Files {
     fn title(&self) -> String {
         let name = self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.dir.display().to_string());
         format!("{name} — Files")
     }
 
-    fn window(&self) -> WindowSettings {
-        WindowSettings { size: Size::new(1040.0, 680.0), min_size: Some(Size::new(640.0, 400.0)), app_id: Some("org.neo.Files".into()), ..Default::default() }
-    }
-
-    fn app_menu(&self) -> Vec<MenuEntry<Msg>> {
-        self.desktop.app_menu(Msg::Desktop)
-    }
-
-    fn theme(&self, system: Scheme) -> Theme {
-        self.desktop.theme(system)
-    }
-
     fn start(&mut self, proxy: Proxy<Msg>) {
-        self.control.start(proxy.clone());
         // The folder it started in, now that someone can hear of it.
-        self.control.emit("folder-shown", json!({ "path": self.dir }));
+        self.say("folder-shown", json!({ "path": self.dir }));
         self.proxy = Some(proxy.clone());
         // One worker makes thumbnails, so a folder of photos does not swamp the machine.
         let (tx, rx) = std::sync::mpsc::channel::<(u64, PathBuf)>();
@@ -708,35 +800,6 @@ impl App for Files {
         }
         self.size_queue = Some(tx);
         self.request_sizes();
-    }
-
-    fn on_window_geometry(&self, geometry: WindowGeometry) -> Option<Msg> {
-        Some(Msg::Geometry(geometry))
-    }
-
-    fn subscriptions(&self) -> Vec<Subscription<Msg>> {
-        vec![Desktop::subscription(Msg::Poll)]
-    }
-
-    fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
-        if let Some(m) = self.control.on_key(k, None) {
-            return Some(m);
-        }
-        let cmd = k.modifiers.command();
-        match &k.key {
-            Key::Up if k.modifiers.alt => Some(Msg::Up),
-            Key::Up => Some(Msg::Select(-1)),
-            Key::Down => Some(Msg::Select(1)),
-            Key::Enter => Some(Msg::Open),
-            Key::Backspace if !cmd => Some(Msg::Back),
-            Key::Backspace | Key::Delete => Some(Msg::Trash),
-            Key::Left if k.modifiers.alt => Some(Msg::Back),
-            Key::Right if k.modifiers.alt => Some(Msg::Forward),
-            Key::Character(c) if cmd && c == "a" => Some(Msg::SelectAll),
-            Key::Character(c) if cmd && c == "h" => Some(Msg::Hidden),
-            Key::Character(c) if cmd && c == "n" && k.modifiers.shift => Some(Msg::NewFolder),
-            _ => None,
-        }
     }
 
     fn update(&mut self, m: Msg) {
@@ -859,7 +922,7 @@ impl App for Files {
                 for p in &targets {
                     match move_to_trash(p) {
                         Ok(_) => {
-                            self.control.emit("trashed", json!({ "path": p }));
+                            self.say("trashed", json!({ "path": p }));
                             moved.push(p.clone());
                         }
                         Err(e) => {
@@ -935,7 +998,6 @@ impl App for Files {
                 }
                 self.request_thumbs();
             }
-            Msg::Geometry(g) => self.width = g.frame.w,
             Msg::Thumb(path, image) => {
                 // Only for a picture still wanted: the folder may have changed.
                 if let Some(slot) = self.thumbs.get_mut(&path) {
@@ -1080,33 +1142,30 @@ impl App for Files {
                     }
                 }
             }
-            Msg::Desktop(m) => {
-                self.desktop.update(m);
-            }
-            Msg::Poll => {
-                self.desktop.poll();
-                self.control.poll();
-                if let Some(e) = self.control.take_failure() {
-                    self.status = Some((Tone::Bad, e));
-                }
-                if dir_stamp(&self.dir) != self.stamp {
-                    let status = self.status.take();
-                    self.reload();
-                    self.status = self.status.take().or(status);
-                }
-            }
+            // The settings panel's own, handled with the desktop.
+            Msg::Desktop(_) => {}
         }
     }
 
-    fn view(&self) -> Element<Msg> {
-        self.desktop.with_settings(self.content(), "Files Settings", Msg::Desktop, vec![])
+    /// The settings files have been looked at: says why a command a key or
+    /// a hook named could not be run, and reads the folder again if it has
+    /// changed on disk.
+    fn poll(&mut self, failure: Option<String>) {
+        if let Some(e) = failure {
+            self.status = Some((Tone::Bad, e));
+        }
+        if dir_stamp(&self.dir) != self.stamp {
+            let status = self.status.take();
+            self.reload();
+            self.status = self.status.take().or(status);
+        }
     }
 }
 
 impl Files {
     /// The window's content, which the settings panel goes over.
-    fn content(&self) -> Element<Msg> {
-        let main = split(self.places(), column().width(Length::Fill).height(Length::Fill).push(self.toolbar()).push(Divider::horizontal()).push(self.list()).push(Divider::horizontal()).push(self.status_bar()));
+    fn content(&self, width: f32) -> Element<Msg> {
+        let main = split(self.places(), column().width(Length::Fill).height(Length::Fill).push(self.toolbar()).push(Divider::horizontal()).push(self.list(width)).push(Divider::horizontal()).push(self.status_bar()));
         // Properties, over everything else until it is closed.
         if let Some(p) = &self.props {
             return neo_desktop::ui::modal(main, self.properties(p), 460.0, Msg::CloseProps);
@@ -1349,9 +1408,9 @@ impl Files {
     }
 
     /// How many tiles fit across the folder view.
-    fn columns(&self) -> usize {
+    fn columns(&self, width: f32) -> usize {
         // The view is the window less the sidebar, its margins and the list's padding.
-        let room = self.width - neo_desktop::ui::SIDEBAR_W - 12.0 - 20.0;
+        let room = width - neo_desktop::ui::SIDEBAR_W - 12.0 - 20.0;
         (((room + TILE_GAP) / (TILE_W + TILE_GAP)).floor() as usize).max(1)
     }
 
@@ -1367,7 +1426,7 @@ impl Files {
             .into()
     }
 
-    fn list(&self) -> Element<Msg> {
+    fn list(&self, width: f32) -> Element<Msg> {
         let v = self.visible();
         let grid = self.view == ViewMode::Grid;
         let mut rows = column().spacing(if grid { TILE_GAP } else { 1.0 }).width(Length::Fill).padding([if grid { 10.0 } else { 4.0 }, 10.0, 10.0, 10.0]);
@@ -1384,7 +1443,7 @@ impl Files {
             if let Some(Naming::Rename { from, name }) = &self.naming {
                 rows = rows.push(self.name_field(file_icon(from, from.is_dir()), name.clone()));
             }
-            for chunk in v.iter().take(MAX_ROWS).collect::<Vec<_>>().chunks(self.columns()) {
+            for chunk in v.iter().take(MAX_ROWS).collect::<Vec<_>>().chunks(self.columns(width)) {
                 rows = rows.push(chunk.iter().fold(row().spacing(TILE_GAP).width(Length::Fill), |r, e| r.push(self.tile(e))));
             }
         } else {
@@ -1404,7 +1463,7 @@ impl Files {
             Some(Naming::Rename { .. }) if grid => 1,
             _ => 0,
         };
-        let at = self.selected.last().and_then(|s| v.iter().position(|e| &e.path == s)).map(|i| lead + if grid { i / self.columns() } else { i });
+        let at = self.selected.last().and_then(|s| v.iter().position(|e| &e.path == s)).map(|i| lead + if grid { i / self.columns(width) } else { i });
         let rows = mouse_area(scrollable(rows).height(Length::Fill).reveal(if at.is_some() { self.reveal } else { 0 }, at.unwrap_or(0))).on_secondary_press(|at| Msg::Context(None, at)).on_drop(move |files| Msg::Drop(here.clone(), files));
         // The grid has no columns to label.
         let mut view = column().width(Length::Fill).height(Length::Fill);
@@ -1524,14 +1583,25 @@ fn main() {
     if let Some(file) = select {
         files.show(file);
     }
-    if let Err(e) = neo::run(files) {
+    if let Err(e) = neo::run_reactive(FilesApp { desktop: Desktop::load(), files }) {
         eprintln!("neo-files: {e}");
         std::process::exit(1);
     }
 }
 
+/// Files running headlessly, at the window's size, in `scheme`.
+fn harness(files: Files, scheme: neo_desktop::SchemePref) -> neo::testing::ReactiveHarness<FilesApp> {
+    let mut desktop = Desktop::load();
+    desktop.appearance.scheme = scheme;
+    neo::testing::reactive(FilesApp { desktop, files }, Size::new(1040.0, 680.0)).expect("GPU")
+}
+
+/// Looks at the folder of a running Files.
+fn with_files<R>(h: &neo::testing::ReactiveHarness<FilesApp>, f: impl FnOnce(&Files) -> R) -> R {
+    h.app().handle().files.with(f)
+}
+
 fn snapshots(dir: PathBuf) {
-    use neo::testing::Harness;
     std::fs::create_dir_all(&dir).expect("create snapshot dir");
 
     // The grid, on a folder of made-up pictures.
@@ -1549,14 +1619,12 @@ fn snapshots(dir: PathBuf) {
         .expect("write sample");
     }
     std::fs::write(album.join("Notes.txt"), "sample").expect("write sample");
-    let mut app = Files::new(album.clone());
-    app.desktop.appearance.scheme = neo_desktop::SchemePref::Light;
-    let mut h = Harness::new(app, Size::new(1040.0, 680.0)).expect("GPU");
-    h.app_mut().update(Msg::View(ViewMode::Grid));
-    h.app_mut().update(Msg::Click(album.join("Harbour.png"), Modifiers::default()));
+    let mut h = harness(Files::new(album.clone()), neo_desktop::SchemePref::Light);
+    h.app_mut().send(Msg::View(ViewMode::Grid));
+    h.app_mut().send(Msg::Click(album.join("Harbour.png"), Modifiers::default()));
     // The thumbnails arrive from the worker.
     for _ in 0..100 {
-        if h.app().thumbs.values().all(|t| *t != Thumb::Loading) && !h.app().thumbs.is_empty() {
+        if with_files(&h, |f| f.thumbs.values().all(|t| *t != Thumb::Loading) && !f.thumbs.is_empty()) {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1572,17 +1640,18 @@ fn snapshots(dir: PathBuf) {
         let mut app = Files::new(root.clone());
         app.measure_now = true;
         app.request_sizes();
-        app.desktop.appearance.scheme = scheme;
         app.selected = vec![root.join("Cargo.toml")];
         // Two folders in the sidebar's Bookmarks.
         app.bookmarks = vec![root.join("crates"), root.join("apps")];
-        let mut h = Harness::new(app, Size::new(1040.0, 680.0)).expect("GPU");
         if name == "files-dark" {
-            h.app_mut().show_hidden = true;
-            h.app_mut().update(Msg::NewFolder);
+            app.show_hidden = true;
+        }
+        let mut h = harness(app, scheme);
+        if name == "files-dark" {
+            h.app_mut().send(Msg::NewFolder);
         } else {
             // The context menu, as a right click on a folder shows it.
-            h.app_mut().update(Msg::Context(Some(root.join("crates")), Point::new(420.0, 212.0)));
+            h.app_mut().send(Msg::Context(Some(root.join("crates")), Point::new(420.0, 212.0)));
         }
         let path = dir.join(format!("{name}.png"));
         h.save_png(&path, 1.0).expect("write png");
@@ -1591,10 +1660,9 @@ fn snapshots(dir: PathBuf) {
 
     // A file's Properties.
     let mut app = Files::new(root.clone());
-    app.desktop.appearance.scheme = neo_desktop::SchemePref::Dark;
     app.update(Msg::Context(Some(root.join("Cargo.lock")), Point::new(300.0, 300.0)));
     app.update(Msg::Choose(Choice::Properties));
-    let mut h = Harness::new(app, Size::new(1040.0, 680.0)).expect("GPU");
+    let mut h = harness(app, neo_desktop::SchemePref::Dark);
     let path = dir.join("files-properties.png");
     h.save_png(&path, 1.0).expect("write png");
     println!("wrote {}", path.display());
@@ -1603,6 +1671,18 @@ fn snapshots(dir: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use armature::App as _;
+
+    /// Files running headlessly, in the look the desktop has.
+    fn running(f: Files) -> neo::testing::ReactiveHarness<FilesApp> {
+        harness(f, Desktop::load().appearance.scheme)
+    }
+
+    /// What is on screen once what was sent has been drawn.
+    fn drawn(h: &mut neo::testing::ReactiveHarness<FilesApp>) -> Vec<u8> {
+        h.frame(Duration::ZERO, 1.0);
+        h.render(1.0)
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("neo-files-{name}-{}", std::process::id()));
@@ -1672,17 +1752,17 @@ mod tests {
         // A selection's size counts the folders in it.
         f.update(Msg::Click(root.join("big"), Modifiers::default()));
         f.update(Msg::Click(root.join("notes.txt"), Modifiers { shift: true, ..Default::default() }));
-        let mut h = neo::testing::Harness::new(f, Size::new(1040.0, 680.0)).unwrap();
+        let mut h = running(f);
         h.render(1.0);
         // While a worker is still counting, the folder says so.
-        h.app_mut().sizes.insert(root.join("alpha"), FolderSize::Measuring);
-        let alpha = h.app().entries.iter().find(|e| e.name == "alpha").unwrap().clone();
-        assert_eq!(h.app().size_of(&alpha), None);
+        h.app().handle().files.with_mut(|f| f.sizes.insert(root.join("alpha"), FolderSize::Measuring));
+        let alpha = with_files(&h, |f| f.entries.iter().find(|e| e.name == "alpha").unwrap().clone());
+        assert_eq!(with_files(&h, |f| f.size_of(&alpha)), None);
         // A late answer for a folder that could not be read keeps what was known.
-        h.app_mut().update(Msg::Measured(root.join("big"), None));
-        assert_eq!(h.app().sizes[&root.join("big")], FolderSize::Known(6000));
-        h.app_mut().update(Msg::Measured(root.join("alpha"), None));
-        assert_eq!(h.app().sizes[&root.join("alpha")], FolderSize::Unknown);
+        h.app_mut().send(Msg::Measured(root.join("big"), None));
+        assert_eq!(with_files(&h, |f| f.sizes[&root.join("big")]), FolderSize::Known(6000));
+        h.app_mut().send(Msg::Measured(root.join("alpha"), None));
+        assert_eq!(with_files(&h, |f| f.sizes[&root.join("alpha")]), FolderSize::Unknown);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1721,10 +1801,10 @@ mod tests {
         assert!(f.bookmarks.is_empty());
         // The sidebar shows them.
         f.update(Msg::BookmarkDrop(vec![root.join("alpha")]));
-        let mut h = neo::testing::Harness::new(f, Size::new(1040.0, 680.0)).unwrap();
+        let mut h = running(f);
         let with = h.render(1.0);
-        h.app_mut().update(Msg::RemoveBookmark(root.join("alpha")));
-        assert!(h.render(1.0) != with);
+        h.app_mut().send(Msg::RemoveBookmark(root.join("alpha")));
+        assert!(drawn(&mut h) != with);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1735,21 +1815,20 @@ mod tests {
             std::fs::write(root.join(format!("file-{i:03}.txt")), "x").unwrap();
         }
         std::fs::write(root.join(".hidden-one"), "x").unwrap();
-        let size = Size::new(1040.0, 680.0);
         // Opened as it is: the top of the folder, with the last file far below.
-        let plain = neo::testing::Harness::new(Files::new(root.clone()), size).unwrap().render(1.0);
+        let plain = running(Files::new(root.clone())).render(1.0);
         // Opened to show the last file: it is selected, and the list has moved to it.
         let mut f = Files::new(root.clone());
         f.show(root.join("file-119.txt"));
         assert_eq!(f.selected, [root.join("file-119.txt")]);
-        let mut h = neo::testing::Harness::new(f, size).unwrap();
+        let mut h = running(f);
         let shown = h.render(1.0);
         assert!(shown != plain);
         // Selected but not brought into view, it would look as it did
         // before but for a row nobody can see.
         let mut unmoved = Files::new(root.clone());
         unmoved.select_only(root.join("file-119.txt"));
-        let unmoved = neo::testing::Harness::new(unmoved, size).unwrap().render(1.0);
+        let unmoved = running(unmoved).render(1.0);
         assert!(unmoved != shown, "the list really has scrolled");
         // The selected row is drawn: its highlight is somewhere in the list.
         // Scrolled, the first rows are gone; one more reveal changes nothing.
@@ -1757,10 +1836,10 @@ mod tests {
         assert!(again == shown, "it is brought into view once, not on every frame");
         // The arrow keys carry the view with the selection, back to the top.
         for _ in 0..125 {
-            h.app_mut().update(Msg::Select(-1));
+            h.app_mut().send(Msg::Select(-1));
         }
-        assert_eq!(h.app().selected, [root.join("alpha")]);
-        assert!(h.render(1.0) != shown);
+        assert_eq!(with_files(&h, |f| f.selected.clone()), [root.join("alpha")]);
+        assert!(drawn(&mut h) != shown);
         // A hidden file asked for is shown, not selected out of sight.
         let mut f = Files::new(root.clone());
         assert!(!f.show_hidden);
@@ -1780,11 +1859,11 @@ mod tests {
         let p = f.props.clone().expect("its properties");
         assert_eq!((p.name.as_str(), p.kind.as_str(), p.size, p.dir), ("notes.txt", "Plain text", 2, false));
         assert!(f.menu.is_none(), "the menu has gone");
-        let mut h = neo::testing::Harness::new(f, Size::new(1040.0, 680.0)).unwrap();
+        let mut h = running(f);
         let shown = h.render(1.0);
         // Escape, or a click outside it, puts it away.
         h.key(Key::Escape, Modifiers::default());
-        assert!(h.app().props.is_none());
+        assert!(with_files(&h, |f| f.props.is_none()));
         assert!(h.render(1.0) != shown);
         let mut f = Files::new(root.clone());
         // Of a folder: what it holds, from the sizes already added up.
@@ -1933,7 +2012,7 @@ mod tests {
             f.view = ViewMode::Grid;
             // The same frame for one of the two; the other left as an icon.
             f.thumbs.insert(root.join(if video { "clip.mov" } else { "shot.png" }), Thumb::Ready(frame()));
-            let mut h = neo::testing::Harness::new(f, Size::new(1040.0, 680.0)).unwrap();
+            let mut h = running(f);
             if let Some(dir) = std::env::var_os("NEO_SHOTS") {
                 h.save_png(PathBuf::from(dir).join(if video { "video-tile.png" } else { "still-tile.png" }), 1.0).unwrap();
             }
@@ -2072,9 +2151,8 @@ mod tests {
         image::RgbaImage::from_pixel(40, 20, image::Rgba([10, 200, 90, 255])).save(root.join("pic.png")).unwrap();
         let mut f = Files::new(root.clone());
         // 1040 wide: 1040 − 212 − 12 − 20 leaves room for five 132-wide tiles and their gaps.
-        assert_eq!(f.columns(), 5);
-        f.update(Msg::Geometry(WindowGeometry { frame: neo::Rect::new(0.0, 0.0, 640.0, 480.0), screen: neo::Rect::ZERO, scale: 1.0 }));
-        assert_eq!(f.columns(), 2);
+        assert_eq!(f.columns(1040.0), 5);
+        assert_eq!(f.columns(640.0), 2);
         // Thumbnails are only wanted in the grid, and only for pictures.
         let (tx, rx) = std::sync::mpsc::channel();
         f.thumb_queue = Some(tx);
@@ -2100,5 +2178,55 @@ mod tests {
         assert!(valid_name("  ").is_err());
         assert!(valid_name("a/b").is_err());
         assert_eq!(valid_name(" notes ").unwrap(), "notes");
+    }
+
+    #[test]
+    fn tiles_are_fitted_to_the_width_the_window_says() {
+        let root = temp_dir("width");
+        let h = running(Files::new(root.clone()));
+        assert_eq!(h.app().handle().width.sample(), 1040.0, "as wide as the window opens, until it says");
+        let _ = h.app().on_window_geometry(neo::WindowGeometry { frame: neo::Rect::new(0.0, 0.0, 640.0, 480.0), screen: neo::Rect::ZERO, scale: 1.0 });
+        assert_eq!(h.app().handle().width.sample(), 640.0);
+        assert_eq!(with_files(&h, |f| f.columns(h.app().handle().width.sample())), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_happens_to_the_folder_is_said() {
+        let root = temp_dir("said");
+        let mut h = running(Files::new(root.clone()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app().handle().shared.control.with(|c| c.watch(tx));
+        h.app_mut().send(Msg::Go(root.join("alpha")));
+        h.app_mut().send(Msg::NewFolder);
+        h.app_mut().send(Msg::NameInput("beta".into()));
+        h.app_mut().send(Msg::NameSubmit);
+        let said: Vec<String> = rx.try_iter().collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("\"files.folder-shown\"") && said[0].contains("alpha"), "{said:?}");
+        assert!(said[1].contains("\"files.folder-created\"") && said[1].contains("beta"), "{said:?}");
+        assert!(with_files(&h, |f| f.said.is_empty()), "and said once");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_with_no_view_of_its_own_is_shown_as_the_settings_and_their_rules_say() {
+        let root = temp_dir("view-rules");
+        std::fs::create_dir_all(root.join("beta")).unwrap();
+        let (desktop, own) = (root.join("neo.toml"), root.join("neo-files.toml"));
+        std::fs::write(&desktop, "").unwrap();
+        std::fs::write(&own, "view = \"compact\"\n\n[[rule]]\nwhen = { path = \"alpha\" }\nset = { view = \"grid\" }\n").unwrap();
+        let poll = neo::frp::Sink::new();
+        let mut f = Files::new(root.clone());
+        f.settings = Some(Live::at(desktop, own, &poll.event()).shape());
+        assert_eq!((f.view_for(&root), f.view_for(&root.join("alpha")), f.view_for(&root.join("beta"))), (ViewMode::Compact, ViewMode::Grid, ViewMode::Compact));
+        // A view chosen for a folder is kept over what the settings say.
+        f.update(Msg::Go(root.join("alpha")));
+        assert_eq!(f.view, ViewMode::Grid);
+        f.update(Msg::View(ViewMode::List));
+        f.update(Msg::Back);
+        f.update(Msg::Forward);
+        assert_eq!(f.view, ViewMode::List);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
