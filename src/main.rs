@@ -10,6 +10,8 @@
 // Release builds on Windows open no console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod archive;
+mod clip;
 mod folders;
 mod props;
 
@@ -130,6 +132,26 @@ struct Files {
     /// What happened, to be said for `neo watch` and hooks: each event's
     /// name and fields, taken once said.
     said: Vec<(&'static str, serde_json::Value)>,
+    /// The sheet for making an archive, while it is open.
+    compressing: Option<Compressing>,
+    /// The format chosen last, offered first the next time.
+    format: archive::Format,
+    /// What this window last cut or copied. The clipboard itself says what
+    /// there is to paste; this says it was cut where the clipboard cannot
+    /// (macOS and Linux), and is all there is in tests.
+    clip: Option<clip::Clip>,
+    /// What was cut, shown faded until it is pasted.
+    cut: std::collections::HashSet<PathBuf>,
+    /// Whether there is anything to paste, looked at when a menu opens.
+    can_paste: bool,
+}
+
+/// What is to go in an archive, and as what.
+#[derive(Clone, Debug)]
+struct Compressing {
+    sources: Vec<PathBuf>,
+    name: String,
+    format: archive::Format,
 }
 
 /// What is known of how much a folder holds.
@@ -182,6 +204,21 @@ enum Msg {
     CloseProps,
     /// Put this text on the clipboard: a path, from the menu or from Properties.
     Copy(String),
+    /// Put the selection on the clipboard: cut, to be moved, or copied.
+    Clip { cut: bool },
+    /// Paste what is on the clipboard into this folder, or into the one given.
+    Paste(Option<PathBuf>),
+    /// A paste finished: what it did, and what was cut if it was moved.
+    Pasted(Result<clip::Pasted, String>, Option<Vec<PathBuf>>),
+    /// The archive's name, as typed in the sheet.
+    ArchiveName(String),
+    ArchiveFormat(archive::Format),
+    /// Make the archive the sheet describes.
+    CompressNow,
+    CloseCompress,
+    /// An archive was made, or what was in one taken out: the path of what
+    /// came of it, to select.
+    Archived(Result<PathBuf, String>),
     /// A right click on a bookmark.
     BookmarkMenu(PathBuf, Point),
     CloseBookmarkMenu,
@@ -218,6 +255,11 @@ fn commands() -> Commands<Msg> {
         .add("new-folder", "Makes a new folder here, asking for its name.", || Msg::NewFolder)
         .add("rename", "Renames the selected entry, asking for the new name.", || Msg::Rename)
         .add("duplicate", "Makes a copy of each selected entry beside it.", || Msg::Act(Choice::Duplicate))
+        .add("cut", "Puts the selected entries on the clipboard, to be moved where they are pasted.", || Msg::Clip { cut: true })
+        .add("copy", "Puts the selected entries on the clipboard, to be copied where they are pasted.", || Msg::Clip { cut: false })
+        .add("paste", "Pastes the files on the clipboard into this folder.", || Msg::Paste(None))
+        .add("compress", "Asks for a name and a format, and puts the selected entries in an archive.", || Msg::Act(Choice::Compress))
+        .add("extract", "Takes out what is in the selected archives, beside them.", || Msg::Act(Choice::Extract))
         .add("copy-path", "Puts the paths of the selected entries, or of this folder, on the clipboard.", || Msg::Act(Choice::CopyPath))
         .add("trash", "Moves the selected entries to the Trash.", || Msg::Trash)
         .add("bookmark", "Puts the selected folder, or this one, in the sidebar, or takes it out.", || Msg::Act(Choice::Bookmark))
@@ -374,8 +416,16 @@ enum Choice {
     /// See what is using the space in a folder, in NeoDisk.
     Disk,
     CopyPath,
+    Cut,
+    Copy,
+    /// Paste into the folder clicked, or into this one.
+    Paste,
     /// Make a copy beside the original.
     Duplicate,
+    /// Put the selection in an archive, from a sheet asking its name and kind.
+    Compress,
+    /// Take out what is in the selected archives, beside them.
+    Extract,
     Properties,
 }
 
@@ -434,6 +484,11 @@ impl Files {
             reveal: 0,
             settings: None,
             said: vec![],
+            compressing: None,
+            format: archive::Format::Zip,
+            clip: None,
+            cut: Default::default(),
+            can_paste: false,
         };
         if let Some(file) = &f.bookmarks_file {
             f.bookmarks = folders::load_bookmarks(file);
@@ -620,6 +675,23 @@ impl Files {
         }
     }
 
+    /// Does `work` away from the window, saying `doing` meanwhile, and
+    /// reports what came of it as [`Msg::Archived`]. Tests, with no worker
+    /// to send it, wait for it.
+    fn background(&mut self, doing: String, work: impl FnOnce() -> Result<PathBuf, String> + Send + 'static) {
+        match self.proxy.clone() {
+            Some(proxy) => {
+                self.status = Some((Tone::Muted, doing));
+                std::thread::spawn(move || {
+                    // A fault in the work still ends the note that it is under way.
+                    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| Err("That stopped with an internal error.".into()));
+                    proxy.send(Msg::Archived(done))
+                });
+            }
+            None => self.update(Msg::Archived(work())),
+        }
+    }
+
     fn finish_naming(&mut self) {
         let Some(naming) = self.naming.take() else { return };
         let result = match &naming {
@@ -662,6 +734,10 @@ fn keys(k: &KeyEvent) -> Option<Msg> {
         Key::Left if k.modifiers.alt => Some(Msg::Back),
         Key::Right if k.modifiers.alt => Some(Msg::Forward),
         Key::Character(c) if cmd && c == "a" => Some(Msg::SelectAll),
+        Key::Character(c) if cmd && c.eq_ignore_ascii_case("x") => Some(Msg::Clip { cut: true }),
+        Key::Character(c) if cmd && c.eq_ignore_ascii_case("c") => Some(Msg::Clip { cut: false }),
+        // Into the folder that is showing, whatever is selected, as Explorer and Finder do.
+        Key::Character(c) if cmd && c.eq_ignore_ascii_case("v") => Some(Msg::Paste(None)),
         Key::Character(c) if cmd && c == "h" => Some(Msg::Hidden),
         Key::Character(c) if cmd && c == "n" && k.modifiers.shift => Some(Msg::NewFolder),
         _ => None,
@@ -1033,6 +1109,108 @@ impl Files {
                 let copied = cfg!(test) || arboard::Clipboard::new().and_then(|mut c| c.set_text(text)).is_ok();
                 self.status = Some(if copied { (Tone::Good, "Copied.".into()) } else { (Tone::Bad, "Could not reach the clipboard.".into()) });
             }
+            Msg::Clip { cut } => {
+                if self.selected.is_empty() {
+                    self.status = Some((Tone::Muted, format!("Select something to {} first.", if cut { "cut" } else { "copy" })));
+                    return;
+                }
+                let paths = self.selected.clone();
+                // Tests leave the clipboard alone.
+                if !cfg!(test)
+                    && let Err(e) = clip::put(&paths, cut)
+                {
+                    self.status = Some((Tone::Bad, e));
+                    return;
+                }
+                let n = items(paths.len());
+                self.status = Some((Tone::Good, if cut { format!("Cut {n}. Paste to move them.") } else { format!("Copied {n}.") }));
+                self.cut = if cut { paths.iter().cloned().collect() } else { Default::default() };
+                self.clip = Some(clip::Clip { paths, cut });
+            }
+            Msg::Paste(into) => {
+                let Some(held) = self.held() else {
+                    self.status = Some((Tone::Muted, "There is nothing to paste.".into()));
+                    return;
+                };
+                let target = into.unwrap_or_else(|| self.dir.clone());
+                let clip::Clip { paths, cut } = held;
+                let moved = cut.then(|| paths.clone());
+                let work = move || clip::paste(&paths, &target, cut);
+                match self.proxy.clone() {
+                    // Copying can take a while; keep the window responsive.
+                    Some(proxy) => {
+                        self.status = Some((Tone::Muted, "Working…".into()));
+                        std::thread::spawn(move || proxy.send(Msg::Pasted(work(), moved)));
+                    }
+                    None => self.update(Msg::Pasted(work(), moved)),
+                }
+            }
+            Msg::Pasted(result, moved) => {
+                self.reload();
+                match result {
+                    Ok(done) => {
+                        if let Some(sources) = moved {
+                            // What was cut is where it was to go: there is nothing left to paste,
+                            // here or, as Explorer has it, on the clipboard.
+                            // (Something else cut meanwhile is still to be pasted.)
+                            if self.clip.as_ref().is_none_or(|c| same_paths(&c.paths, &sources)) {
+                                self.cut.clear();
+                                self.clip = None;
+                            }
+                            if !cfg!(test) && clip::read().is_some_and(|c| same_paths(&c.paths, &sources)) {
+                                clip::clear();
+                            }
+                        }
+                        self.status = Some(match (done.moved, done.copied) {
+                            (0, 0) => (Tone::Muted, "They are already here.".into()),
+                            (n, 0) => (Tone::Good, format!("Moved {}.", items(n))),
+                            (0, n) => (Tone::Good, format!("Pasted {}.", items(n))),
+                            (m, c) => (Tone::Good, format!("Moved {} and pasted {}.", items(m), items(c))),
+                        });
+                        // What was pasted into this folder is selected, to see and act on.
+                        let here: Vec<PathBuf> = done.made.into_iter().filter(|p| p.parent() == Some(self.dir.as_path())).collect();
+                        if !here.is_empty() {
+                            self.anchor = here.last().cloned();
+                            self.selected = here;
+                            self.reveal += 1;
+                        }
+                    }
+                    Err(e) => self.status = Some((Tone::Bad, format!("Could not paste: {e}"))),
+                }
+                self.selected.retain(|p| p.symlink_metadata().is_ok());
+            }
+            Msg::ArchiveName(name) => {
+                if let Some(c) = &mut self.compressing {
+                    c.name = name;
+                }
+            }
+            Msg::ArchiveFormat(format) => {
+                if let Some(c) = &mut self.compressing {
+                    c.format = format;
+                }
+            }
+            Msg::CloseCompress => self.compressing = None,
+            Msg::CompressNow => {
+                let Some(c) = self.compressing.take() else { return };
+                self.format = c.format;
+                let dir = self.dir.clone();
+                let what = quoted_or_count(&c.sources, "items");
+                self.background(format!("Compressing {what}…"), move || archive::compress(&c.sources, &dir, &c.name, c.format).map_err(|e| format!("Could not compress {what}: {e}")));
+            }
+            Msg::Archived(result) => {
+                self.reload();
+                match result {
+                    Ok(path) => {
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        self.status = Some((Tone::Good, format!("Made “{name}”.")));
+                        // What came of it, selected and in sight, if it is here.
+                        if path.parent() == Some(self.dir.as_path()) {
+                            self.show(path);
+                        }
+                    }
+                    Err(e) => self.status = Some((Tone::Bad, e)),
+                }
+            }
             Msg::BookmarkMenu(path, at) => self.bookmark_menu = Some((path, at)),
             Msg::CloseBookmarkMenu => self.bookmark_menu = None,
             Msg::Show(path) => {
@@ -1061,6 +1239,9 @@ impl Files {
                     self.select_only(p.clone());
                 }
                 self.menu = Some((path, at));
+                // An X11 clipboard whose owner has hung takes seconds to say so,
+                // so there Paste is offered, and looks when it is chosen.
+                self.can_paste = cfg!(all(target_os = "linux", not(test))) || self.held().is_some();
             }
             Msg::CloseMenu => self.menu = None,
             Msg::Choose(choice) => {
@@ -1093,6 +1274,10 @@ impl Files {
                         let paths: Vec<String> = if target.is_some() { self.selected.iter().map(|p| p.display().to_string()).collect() } else { vec![self.dir.display().to_string()] };
                         self.update(Msg::Copy(paths.join("\n")));
                     }
+                    Choice::Cut => self.update(Msg::Clip { cut: true }),
+                    Choice::Copy => self.update(Msg::Clip { cut: false }),
+                    // Onto a folder, into it; anywhere else, into this one.
+                    Choice::Paste => self.update(Msg::Paste(target.filter(|p| p.is_dir()))),
                     Choice::Duplicate => {
                         let sources = self.selected.clone();
                         let work = move || {
@@ -1111,6 +1296,26 @@ impl Files {
                             }
                             None => self.update(Msg::Dropped(work())),
                         }
+                    }
+                    Choice::Compress => {
+                        if !self.selected.is_empty() {
+                            self.compressing = Some(Compressing { name: archive::suggested_name(&self.selected), sources: self.selected.clone(), format: self.format });
+                        }
+                    }
+                    Choice::Extract => {
+                        let archives: Vec<PathBuf> = self.selected.iter().filter(|p| archive::can_extract(p)).cloned().collect();
+                        if archives.is_empty() {
+                            return;
+                        }
+                        let dir = self.dir.clone();
+                        let what = quoted_or_count(&archives, "archives");
+                        self.background(format!("Extracting {what}…"), move || {
+                            let mut last = None;
+                            for a in &archives {
+                                last = Some(archive::extract(a, &dir).map_err(|e| format!("Could not extract {}: {e}", quoted_or_count(std::slice::from_ref(a), "")))?);
+                            }
+                            last.ok_or_else(|| "There was nothing to extract.".to_owned())
+                        });
                     }
                     Choice::Properties => {
                         let path = target.unwrap_or_else(|| self.dir.clone());
@@ -1166,6 +1371,11 @@ impl Files {
     /// The window's content, which the settings panel goes over.
     fn content(&self, width: f32) -> Element<Msg> {
         let main = split(self.places(), column().width(Length::Fill).height(Length::Fill).push(self.toolbar()).push(Divider::horizontal()).push(self.list(width)).push(Divider::horizontal()).push(self.status_bar()));
+        // Whatever goes over the folder leaves it where it is in the tree,
+        // so it stays scrolled where it was (see `over`).
+        if let Some(c) = &self.compressing {
+            return neo_desktop::ui::modal(main, self.compress_sheet(c), 440.0, Msg::CloseCompress);
+        }
         // Properties, over everything else until it is closed.
         if let Some(p) = &self.props {
             return neo_desktop::ui::modal(main, self.properties(p), 460.0, Msg::CloseProps);
@@ -1173,18 +1383,27 @@ impl Files {
         // The menu on a bookmark in the sidebar.
         if let Some((path, at)) = &self.bookmark_menu {
             let items = vec![MenuItem::new("Open", Msg::Go(path.clone())).icon(icons::FOLDER_OPEN), MenuItem::separator(), MenuItem::new("Remove from Sidebar", Msg::RemoveBookmark(path.clone())).icon(icons::BOOKMARK_MINUS)];
-            return stack().width(Length::Fill).height(Length::Fill).push(main).push(popup_menu(*at, items, Msg::CloseBookmarkMenu)).into();
+            return neo_desktop::ui::over(main, Some(popup_menu(*at, items, Msg::CloseBookmarkMenu).into()));
         }
-        let Some((target, at)) = &self.menu else { return main };
+        let Some((target, at)) = &self.menu else { return neo_desktop::ui::over(main, None) };
         let entry = target.as_ref().and_then(|p| self.entries.iter().find(|e| &e.path == p));
         let items = match entry {
             // Several entries are selected: the menu acts on all of them.
             Some(_) if self.selected.len() > 1 => vec![
                 MenuItem::new(format!("Open {} Items", self.selected.len()), Msg::Choose(Choice::Open)).icon(icons::EXTERNAL_LINK),
                 MenuItem::separator(),
+                MenuItem::new(format!("Cut {} Items", self.selected.len()), Msg::Choose(Choice::Cut)).icon(icons::SCISSORS),
+                MenuItem::new(format!("Copy {} Items", self.selected.len()), Msg::Choose(Choice::Copy)).icon(icons::COPY),
                 MenuItem::new("Copy Paths", Msg::Choose(Choice::CopyPath)).icon(icons::CLIPBOARD_COPY),
-                MenuItem::new(format!("Duplicate {} Items", self.selected.len()), Msg::Choose(Choice::Duplicate)).icon(icons::COPY),
+                MenuItem::new(format!("Duplicate {} Items", self.selected.len()), Msg::Choose(Choice::Duplicate)).icon(icons::COPY_PLUS),
                 MenuItem::disabled("Rename…").icon(icons::PENCIL),
+                MenuItem::separator(),
+                match self.selected.iter().filter(|p| archive::can_extract(p)).count() {
+                    0 => MenuItem::disabled("Extract Here").icon(icons::PACKAGE_OPEN),
+                    1 => MenuItem::new("Extract the Archive Here", Msg::Choose(Choice::Extract)).icon(icons::PACKAGE_OPEN),
+                    n => MenuItem::new(format!("Extract {n} Archives Here"), Msg::Choose(Choice::Extract)).icon(icons::PACKAGE_OPEN),
+                },
+                MenuItem::new(format!("Compress {} Items…", self.selected.len()), Msg::Choose(Choice::Compress)).icon(icons::FILE_ARCHIVE),
                 MenuItem::separator(),
                 MenuItem::new(format!("Move {} Items to Trash", self.selected.len()), Msg::Choose(Choice::Trash)).icon(icons::TRASH_2).danger(),
             ],
@@ -1199,11 +1418,21 @@ impl Files {
                     let marked = self.bookmarks.contains(&e.path);
                     items.push(MenuItem::new(if marked { "Remove from Sidebar" } else { "Add to Sidebar" }, Msg::Choose(Choice::Bookmark)).icon(if marked { icons::BOOKMARK_MINUS } else { icons::BOOKMARK_PLUS }));
                 }
+                items.extend([MenuItem::separator(), MenuItem::new("Cut", Msg::Choose(Choice::Cut)).icon(icons::SCISSORS), MenuItem::new("Copy", Msg::Choose(Choice::Copy)).icon(icons::COPY)]);
+                if e.dir {
+                    items.push(self.paste_item("Paste into Folder"));
+                }
                 items.extend([
-                    MenuItem::separator(),
                     MenuItem::new("Copy Path", Msg::Choose(Choice::CopyPath)).icon(icons::CLIPBOARD_COPY),
-                    MenuItem::new("Duplicate", Msg::Choose(Choice::Duplicate)).icon(icons::COPY),
+                    MenuItem::new("Duplicate", Msg::Choose(Choice::Duplicate)).icon(icons::COPY_PLUS),
                     MenuItem::new("Rename…", Msg::Choose(Choice::Rename)).icon(icons::PENCIL),
+                    MenuItem::separator(),
+                ]);
+                if !e.dir && archive::can_extract(&e.path) {
+                    items.push(MenuItem::new("Extract Here", Msg::Choose(Choice::Extract)).icon(icons::PACKAGE_OPEN));
+                }
+                items.extend([
+                    MenuItem::new("Compress…", Msg::Choose(Choice::Compress)).icon(icons::FILE_ARCHIVE),
                     MenuItem::separator(),
                     MenuItem::new("Properties", Msg::Choose(Choice::Properties)).icon(icons::INFO),
                     MenuItem::separator(),
@@ -1213,6 +1442,8 @@ impl Files {
             }
             None => vec![
                 MenuItem::new("New Folder", Msg::Choose(Choice::NewFolder)).icon(icons::FOLDER_PLUS),
+                self.paste_item("Paste"),
+                MenuItem::separator(),
                 MenuItem::new("Open Terminal Here", Msg::Choose(Choice::Terminal)).icon(icons::SQUARE_TERMINAL),
                 MenuItem::new("Open This Folder in NeoCode", Msg::Choose(Choice::Code)).icon(icons::CODE),
                 MenuItem::new("See What Is Using It", Msg::Choose(Choice::Disk)).icon(icons::CHART_PIE),
@@ -1227,8 +1458,49 @@ impl Files {
                 MenuItem::new("Properties", Msg::Choose(Choice::Properties)).icon(icons::INFO),
             ],
         };
-        stack().width(Length::Fill).height(Length::Fill).push(main).push(popup_menu(*at, items, Msg::CloseMenu)).into()
+        neo_desktop::ui::over(main, Some(popup_menu(*at, items, Msg::CloseMenu).into()))
     }
+
+    /// Paste in a menu, greyed out when there is nothing to paste.
+    fn paste_item(&self, label: &str) -> MenuItem<Msg> {
+        if self.can_paste { MenuItem::new(label, Msg::Choose(Choice::Paste)) } else { MenuItem::disabled(label) }.icon(icons::CLIPBOARD_PASTE)
+    }
+
+    /// What there is to paste: what is on the clipboard, taken as cut if
+    /// the clipboard says so or this window cut it. Tests leave the
+    /// clipboard alone and have only what was cut or copied here.
+    fn held(&self) -> Option<clip::Clip> {
+        if cfg!(test) {
+            return self.clip.clone();
+        }
+        let mut held = clip::read()?;
+        held.cut |= self.clip.as_ref().is_some_and(|mine| mine.cut && same_paths(&mine.paths, &held.paths));
+        Some(held)
+    }
+}
+
+/// One path's name in quotes, or how many there are: "“notes.md”", "3 items".
+fn quoted_or_count(paths: &[PathBuf], many: &str) -> String {
+    match paths {
+        [one] => format!("“{}”", one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+        _ => format!("{} {many}", paths.len()),
+    }
+}
+
+/// "1 item", "3 items".
+fn items(n: usize) -> String {
+    if n == 1 { "1 item".into() } else { format!("{n} items") }
+}
+
+/// Whether two lists name the same files, however the system wrote them
+/// down: Windows may hand back a path with `\\?\` before it, or in other case.
+fn same_paths(a: &[PathBuf], b: &[PathBuf]) -> bool {
+    let plain = |p: &PathBuf| {
+        let s = p.to_string_lossy();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        if cfg!(windows) { s.to_lowercase() } else { s.to_owned() }
+    };
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| plain(x) == plain(y))
 }
 
 impl Files {
@@ -1369,7 +1641,7 @@ impl Files {
         };
         let when = e.modified.map(friendly_time).unwrap_or_default();
         let created = e.created.map(friendly_time).unwrap_or_else(|| "—".into());
-        let faded = if e.hidden() { Tone::Muted } else { Tone::Inherit };
+        let faded = if e.hidden() || self.cut.contains(&e.path) { Tone::Muted } else { Tone::Inherit };
         let name = text(e.name.clone()).no_wrap().tone(faded).width(Length::Fill);
         let content = row()
             .spacing(12.0)
@@ -1395,7 +1667,7 @@ impl Files {
             Some(Thumb::Ready(image)) => picture(image).width(108.0).height(84.0).into(),
             _ => icon(Self::entry_icon(e)).size(44.0).tone(if e.dir { Tone::Accent } else { Tone::Muted }).into(),
         };
-        let faded = if e.hidden() { Tone::Muted } else { Tone::Inherit };
+        let faded = if e.hidden() || self.cut.contains(&e.path) { Tone::Muted } else { Tone::Inherit };
         let content = column()
             .spacing(6.0)
             .align(Align::Center)
@@ -1471,6 +1743,34 @@ impl Files {
             view = view.push(self.header());
         }
         view.push(rows).into()
+    }
+
+    /// The sheet for making an archive: its name and its kind.
+    fn compress_sheet(&self, c: &Compressing) -> Element<Msg> {
+        let name = row()
+            .spacing(8.0)
+            .align(Align::Center)
+            .width(Length::Fill)
+            .push(text_input("Name", c.name.clone()).on_input(Msg::ArchiveName).on_submit(Msg::CompressNow).on_cancel(Msg::CloseCompress).autofocus(true))
+            .push(text(c.format.extension()).tone(Tone::Muted));
+        let all = archive::Format::ALL;
+        let formats = segmented(all.iter().map(|f| f.label()), all.iter().position(|f| *f == c.format), move |i| Msg::ArchiveFormat(all[i.min(all.len() - 1)]));
+        let ready = !c.name.trim().is_empty();
+        let foot = row()
+            .spacing(8.0)
+            .width(Length::Fill)
+            .push(Space::fill_x())
+            .push(button("Cancel").on_press(Msg::CloseCompress))
+            .push(Button::new(text("Compress").role(TextRole::Strong)).kind(ButtonKind::Accent).on_press_maybe(ready.then_some(Msg::CompressNow)));
+        column()
+            .spacing(14.0)
+            .width(Length::Fill)
+            .push(text(format!("Compress {}", quoted_or_count(&c.sources, "Items"))).role(TextRole::Title))
+            .push(name)
+            .push(formats)
+            .push(text(c.format.about()).role(TextRole::Caption).tone(Tone::Muted).width(Length::Fill))
+            .push(foot)
+            .into()
     }
 
     /// Everything known about one file or folder.
@@ -1657,6 +1957,17 @@ fn snapshots(dir: PathBuf) {
         h.save_png(&path, 1.0).expect("write png");
         println!("wrote {}", path.display());
     }
+
+    // The sheet for making an archive.
+    let mut app = Files::new(root.clone());
+    app.selected = vec![root.join("src"), root.join("Cargo.toml")];
+    app.update(Msg::Context(Some(root.join("Cargo.toml")), Point::new(420.0, 212.0)));
+    app.update(Msg::Choose(Choice::Compress));
+    app.update(Msg::ArchiveFormat(archive::Format::TarZst));
+    let mut h = harness(app, neo_desktop::SchemePref::Light);
+    let path = dir.join("files-compress.png");
+    h.save_png(&path, 1.0).expect("write png");
+    println!("wrote {}", path.display());
 
     // A file's Properties.
     let mut app = Files::new(root.clone());
@@ -1849,6 +2160,76 @@ mod tests {
     }
 
     #[test]
+    fn a_menu_opened_over_the_list_leaves_it_scrolled_where_it_was() {
+        let root = temp_dir("menu-scroll");
+        for i in 0..120 {
+            std::fs::write(root.join(format!("file-{i:03}.txt")), "x").unwrap();
+        }
+        let mut h = running(Files::new(root.clone()));
+        let top = drawn(&mut h);
+        h.event(neo::Event::Wheel { pos: Point::new(500.0, 400.0), delta: Point::new(0.0, 2000.0) });
+        let scrolled = drawn(&mut h);
+        assert!(scrolled != top, "the wheel scrolled the list");
+        // A right click on the folder's background, drawn, and put away again.
+        for (menu, close) in [(Msg::Context(None, Point::new(500.0, 400.0)), Msg::CloseMenu), (Msg::BookmarkMenu(root.join("alpha"), Point::new(100.0, 300.0)), Msg::CloseBookmarkMenu)] {
+            h.app_mut().send(menu);
+            let open = drawn(&mut h);
+            assert!(open != scrolled);
+            h.app_mut().send(close);
+            assert!(drawn(&mut h) == scrolled, "back where it was, not at the top");
+        }
+        // And the same with a sheet over it.
+        h.app_mut().send(Msg::Click(root.join("notes.txt"), Modifiers::default()));
+        let chosen = drawn(&mut h);
+        h.app_mut().send(Msg::Context(Some(root.join("notes.txt")), Point::new(500.0, 400.0)));
+        h.app_mut().send(Msg::Choose(Choice::Compress));
+        assert!(drawn(&mut h) != chosen, "the sheet shows");
+        h.app_mut().send(Msg::CloseCompress);
+        assert!(drawn(&mut h) == chosen);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn files_are_compressed_and_extracted_from_the_menu() {
+        let root = temp_dir("archive");
+        std::fs::write(root.join("alpha/inner.txt"), "inside").unwrap();
+        let mut f = Files::new(root.clone());
+        // Two things chosen: offered as "Archive", as a ZIP to begin with.
+        f.update(Msg::Click(root.join("alpha"), Modifiers::default()));
+        f.update(Msg::Click(root.join("notes.txt"), Modifiers { ctrl: !cfg!(target_os = "macos"), logo: cfg!(target_os = "macos"), ..Default::default() }));
+        f.update(Msg::Context(Some(root.join("notes.txt")), Point::new(300.0, 200.0)));
+        f.update(Msg::Choose(Choice::Compress));
+        let c = f.compressing.clone().expect("the sheet");
+        assert_eq!((c.name.as_str(), c.format, c.sources.len()), ("Archive", archive::Format::Zip, 2));
+        // Named and made as another kind, which is offered first the next time.
+        f.update(Msg::ArchiveName("Both".into()));
+        f.update(Msg::ArchiveFormat(archive::Format::TarZst));
+        f.update(Msg::CompressNow);
+        let made = root.join("Both.tar.zst");
+        assert!(made.is_file(), "{:?}", f.status);
+        assert!(f.compressing.is_none() && f.format == archive::Format::TarZst);
+        assert_eq!(f.selected, [made.clone()], "what was made is selected");
+        // Extracted beside it: two things, so in a folder of the archive's name.
+        f.update(Msg::Context(Some(made.clone()), Point::new(300.0, 200.0)));
+        f.update(Msg::Choose(Choice::Extract));
+        assert_eq!(f.selected, [root.join("Both")], "{:?}", f.status);
+        assert_eq!(std::fs::read_to_string(root.join("Both/alpha/inner.txt")).unwrap(), "inside");
+        assert_eq!(std::fs::read_to_string(root.join("Both/notes.txt")).unwrap(), "hi");
+        // One file on its own comes out beside itself, under a name not taken.
+        f.update(Msg::Click(root.join("notes.txt"), Modifiers::default()));
+        f.update(Msg::Context(Some(root.join("notes.txt")), Point::new(300.0, 200.0)));
+        f.update(Msg::Choose(Choice::Compress));
+        assert_eq!(f.compressing.as_ref().map(|c| c.name.as_str()), Some("notes"));
+        f.update(Msg::ArchiveFormat(archive::Format::Zip));
+        f.update(Msg::CompressNow);
+        f.update(Msg::Context(Some(root.join("notes.zip")), Point::new(300.0, 200.0)));
+        f.update(Msg::Choose(Choice::Extract));
+        assert_eq!(f.selected, [root.join("notes 2.txt")]);
+        assert_eq!(std::fs::read_to_string(root.join("notes 2.txt")).unwrap(), "hi");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn the_menu_offers_properties_a_copy_of_the_path_and_a_duplicate() {
         let root = temp_dir("menu-more");
         std::fs::write(root.join("alpha/inner.txt"), vec![0u8; 700]).unwrap();
@@ -2009,10 +2390,12 @@ mod tests {
         let frame = || Image::frame(4, 3, vec![200u8; 4 * 3 * 4]);
         let render = |video: bool| {
             let mut f = Files::new(root.clone());
-            f.view = ViewMode::Grid;
             // The same frame for one of the two; the other left as an icon.
             f.thumbs.insert(root.join(if video { "clip.mov" } else { "shot.png" }), Thumb::Ready(frame()));
-            let mut h = running(f);
+            // Dark, so that nothing else on the tiles is white.
+            let mut h = harness(f, neo_desktop::SchemePref::Dark);
+            // Chosen once it runs: it opens a folder as it was last looked at.
+            h.app_mut().send(Msg::View(ViewMode::Grid));
             if let Some(dir) = std::env::var_os("NEO_SHOTS") {
                 h.save_png(PathBuf::from(dir).join(if video { "video-tile.png" } else { "still-tile.png" }), 1.0).unwrap();
             }
@@ -2143,6 +2526,70 @@ mod tests {
         assert!(f.status.as_ref().is_some_and(|(_, m)| m == "Copied 1 item."));
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn copy_cut_and_paste_by_the_keys_and_from_the_menus() {
+        let root = temp_dir("clip");
+        std::fs::write(root.join("other.txt"), "o").unwrap();
+        let cmd = Modifiers { ctrl: !cfg!(target_os = "macos"), logo: cfg!(target_os = "macos"), ..Default::default() };
+        let mut h = running(Files::new(root.clone()));
+        fn says(h: &neo::testing::ReactiveHarness<FilesApp>) -> Option<String> {
+            with_files(h, |f| f.status.as_ref().map(|(_, m)| m.clone()))
+        }
+        // A paste is done by a worker; wait for its word.
+        fn settle(h: &mut neo::testing::ReactiveHarness<FilesApp>) {
+            for _ in 0..500 {
+                if says(h).as_deref() != Some("Working…") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                h.advance(Duration::from_millis(5));
+            }
+        }
+        let key = |h: &mut neo::testing::ReactiveHarness<FilesApp>, c: &str| {
+            h.key(Key::Character(c.into()), cmd);
+            settle(h);
+        };
+        // Nothing yet: nothing to paste, and nothing selected to copy.
+        key(&mut h, "v");
+        assert_eq!(says(&h).as_deref(), Some("There is nothing to paste."));
+        key(&mut h, "c");
+        assert_eq!(says(&h).as_deref(), Some("Select something to copy first."));
+        // Copied and pasted in the same folder: a copy beside it, selected.
+        h.app_mut().send(Msg::Click(root.join("notes.txt"), Modifiers::default()));
+        key(&mut h, "c");
+        key(&mut h, "v");
+        assert_eq!(std::fs::read_to_string(root.join("notes copy.txt")).unwrap(), "hi");
+        assert_eq!(with_files(&h, |f| f.selected.clone()), [root.join("notes copy.txt")]);
+        assert_eq!(says(&h).as_deref(), Some("Pasted 1 item."));
+        // Pasted again, into a folder from its menu: the copy is still held.
+        h.app_mut().send(Msg::Context(Some(root.join("alpha")), Point::new(300.0, 200.0)));
+        assert!(with_files(&h, |f| f.can_paste));
+        h.app_mut().send(Msg::Choose(Choice::Paste));
+        settle(&mut h);
+        assert!(root.join("alpha/notes.txt").exists() && root.join("notes.txt").exists());
+        // Cut: faded until pasted, then moved, and nothing is left to paste.
+        h.app_mut().send(Msg::Click(root.join("other.txt"), Modifiers::default()));
+        h.app_mut().send(Msg::Click(root.join("notes copy.txt"), Modifiers { shift: true, ..Default::default() }));
+        let cut: std::collections::HashSet<PathBuf> = with_files(&h, |f| f.selected.iter().cloned().collect());
+        assert_eq!(cut.len(), 3, "notes copy.txt to other.txt: {cut:?}");
+        key(&mut h, "x");
+        assert_eq!(with_files(&h, |f| f.cut.clone()), cut);
+        h.app_mut().send(Msg::Go(root.join("alpha")));
+        // There is a notes.txt here already: nothing is written over, and nothing moves.
+        key(&mut h, "v");
+        assert!(with_files(&h, |f| f.status.as_ref().is_some_and(|(t, m)| *t == Tone::Bad && m.contains("already a notes.txt"))), "{:?}", says(&h));
+        assert!(root.join("other.txt").exists());
+        std::fs::remove_file(root.join("alpha/notes.txt")).unwrap();
+        key(&mut h, "v");
+        assert_eq!(says(&h).as_deref(), Some("Moved 3 items."));
+        assert!(!root.join("other.txt").exists() && root.join("alpha/other.txt").exists() && root.join("alpha/notes copy.txt").exists());
+        assert!(with_files(&h, |f| f.cut.is_empty() && f.clip.is_none()));
+        assert_eq!(with_files(&h, |f| f.selected.len()), 3);
+        h.app_mut().send(Msg::Context(None, Point::new(300.0, 200.0)));
+        assert!(!with_files(&h, |f| f.can_paste), "what was cut has been pasted");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
