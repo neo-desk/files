@@ -144,6 +144,57 @@ struct Files {
     cut: std::collections::HashSet<PathBuf>,
     /// Whether there is anything to paste, looked at when a menu opens.
     can_paste: bool,
+    /// The copies, moves and archives under way, by number, which restarts
+    /// wait for.
+    jobs: Vec<(u64, Job)>,
+    /// The number the last job was given.
+    last_job: u64,
+}
+
+/// Work done away from the window that restarting Files would cut short,
+/// leaving files half copied or moved, or an archive half made or taken out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Job {
+    Copy,
+    Move,
+    Compress,
+    Extract,
+}
+
+/// What a restart waits for while `jobs` are under way, read after
+/// "restarts once"; nothing when none are.
+fn restart_hold(jobs: &[Job]) -> Option<&'static str> {
+    let first = *jobs.first()?;
+    if jobs.iter().any(|j| *j != first) {
+        return Some("the file operations finish");
+    }
+    Some(match (first, jobs.len() > 1) {
+        (Job::Copy, false) => "the copy finishes",
+        (Job::Copy, true) => "the copies finish",
+        (Job::Move, false) => "the move finishes",
+        (Job::Move, true) => "the moves finish",
+        (Job::Compress, false) => "the archive is made",
+        (Job::Compress, true) => "the archives are made",
+        (Job::Extract, false) => "the extraction finishes",
+        (Job::Extract, true) => "the extractions finish",
+    })
+}
+
+/// What a drop of `sources` into another folder does: what came from the
+/// folder showing, `here`, is moved, and anything else copied, so a drop
+/// with anything from elsewhere copies.
+fn dropped_as(sources: &[PathBuf], here: &Path) -> Job {
+    if sources.iter().all(|p| p.parent() == Some(here)) { Job::Move } else { Job::Copy }
+}
+
+/// Runs `work` on a thread of its own and sends what came of it as
+/// `answer` says. A fault in the work still sends an answer, so the job it
+/// was ends and no longer holds restarts.
+fn spawn_answer<T: Send + 'static>(proxy: Proxy<Msg>, work: impl FnOnce() -> Result<T, String> + Send + 'static, answer: impl FnOnce(Result<T, String>) -> Msg + Send + 'static) {
+    std::thread::spawn(move || {
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| Err("That stopped with an internal error.".into()));
+        proxy.send(answer(done))
+    });
 }
 
 /// What is to go in an archive, and as what.
@@ -190,7 +241,7 @@ enum Msg {
     /// Files were let go over a folder: this one, a subfolder or a place.
     Drop(PathBuf, Vec<PathBuf>),
     /// A drop finished copying or moving.
-    Dropped(Result<neo_desktop::fs::Transferred, String>),
+    Dropped(u64, Result<neo_desktop::fs::Transferred, String>),
     View(ViewMode),
     /// The worker finished a thumbnail, or found the file is not a picture.
     Thumb(PathBuf, Option<Image>),
@@ -209,7 +260,7 @@ enum Msg {
     /// Paste what is on the clipboard into this folder, or into the one given.
     Paste(Option<PathBuf>),
     /// A paste finished: what it did, and what was cut if it was moved.
-    Pasted(Result<clip::Pasted, String>, Option<Vec<PathBuf>>),
+    Pasted(u64, Result<clip::Pasted, String>, Option<Vec<PathBuf>>),
     /// The archive's name, as typed in the sheet.
     ArchiveName(String),
     ArchiveFormat(archive::Format),
@@ -218,7 +269,7 @@ enum Msg {
     CloseCompress,
     /// An archive was made, or what was in one taken out: the path of what
     /// came of it, to select.
-    Archived(Result<PathBuf, String>),
+    Archived(u64, Result<PathBuf, String>),
     /// A right click on a bookmark.
     BookmarkMenu(PathBuf, Point),
     CloseBookmarkMenu,
@@ -489,6 +540,8 @@ impl Files {
             clip: None,
             cut: Default::default(),
             can_paste: false,
+            jobs: Vec::new(),
+            last_job: 0,
         };
         if let Some(file) = &f.bookmarks_file {
             f.bookmarks = folders::load_bookmarks(file);
@@ -678,18 +731,34 @@ impl Files {
     /// Does `work` away from the window, saying `doing` meanwhile, and
     /// reports what came of it as [`Msg::Archived`]. Tests, with no worker
     /// to send it, wait for it.
-    fn background(&mut self, doing: String, work: impl FnOnce() -> Result<PathBuf, String> + Send + 'static) {
+    fn background(&mut self, job: Job, doing: String, work: impl FnOnce() -> Result<PathBuf, String> + Send + 'static) {
+        let id = self.begin(job);
         match self.proxy.clone() {
             Some(proxy) => {
                 self.status = Some((Tone::Muted, doing));
-                std::thread::spawn(move || {
-                    // A fault in the work still ends the note that it is under way.
-                    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| Err("That stopped with an internal error.".into()));
-                    proxy.send(Msg::Archived(done))
-                });
+                // A fault in the work still ends the note that it is under way.
+                spawn_answer(proxy, work, move |done| Msg::Archived(id, done));
             }
-            None => self.update(Msg::Archived(work())),
+            None => self.update(Msg::Archived(id, work())),
         }
+    }
+
+    /// Notes that `job` has begun, until its answer comes with the number
+    /// this gives it.
+    fn begin(&mut self, job: Job) -> u64 {
+        self.last_job += 1;
+        self.jobs.push((self.last_job, job));
+        self.last_job
+    }
+
+    /// The job numbered `id` has finished, well or not.
+    fn end(&mut self, id: u64) {
+        self.jobs.retain(|(n, _)| *n != id);
+    }
+
+    /// What a restart waits for now: the copies, moves and archives under way.
+    fn restart_hold(&self) -> Option<&'static str> {
+        restart_hold(&self.jobs.iter().map(|(_, job)| *job).collect::<Vec<_>>())
     }
 
     fn finish_naming(&mut self) {
@@ -879,6 +948,14 @@ impl Files {
     }
 
     fn update(&mut self, m: Msg) {
+        self.step(m);
+        // Restarting now would cut short a copy, move or archive under way:
+        // a restart asked for, here or from NeoToolbox, waits for it. Set
+        // after every message, so it always matches what is under way.
+        neo_desktop::update::hold_restart(self.restart_hold());
+    }
+
+    fn step(&mut self, m: Msg) {
         match m {
             Msg::Go(p) => self.navigate(p),
             Msg::Back => {
@@ -1037,17 +1114,19 @@ impl Files {
             Msg::Drop(target, sources) => {
                 // What came from this folder is moved; anything else is copied.
                 let here = self.dir.clone();
+                let id = self.begin(dropped_as(&sources, &here));
                 let work = move || neo_desktop::fs::transfer(&sources, &target, Some(&here)).map_err(|e| e.to_string());
                 match self.proxy.clone() {
                     // Copying can take a while; keep the window responsive.
                     Some(proxy) => {
                         self.status = Some((Tone::Muted, "Working…".into()));
-                        std::thread::spawn(move || proxy.send(Msg::Dropped(work())));
+                        spawn_answer(proxy, work, move |done| Msg::Dropped(id, done));
                     }
-                    None => self.update(Msg::Dropped(work())),
+                    None => self.update(Msg::Dropped(id, work())),
                 }
             }
-            Msg::Dropped(result) => {
+            Msg::Dropped(id, result) => {
+                self.end(id);
                 self.reload();
                 let count = |n: usize| if n == 1 { "1 item".to_string() } else { format!("{n} items") };
                 self.status = match result {
@@ -1135,17 +1214,19 @@ impl Files {
                 let target = into.unwrap_or_else(|| self.dir.clone());
                 let clip::Clip { paths, cut } = held;
                 let moved = cut.then(|| paths.clone());
+                let id = self.begin(if cut { Job::Move } else { Job::Copy });
                 let work = move || clip::paste(&paths, &target, cut);
                 match self.proxy.clone() {
                     // Copying can take a while; keep the window responsive.
                     Some(proxy) => {
                         self.status = Some((Tone::Muted, "Working…".into()));
-                        std::thread::spawn(move || proxy.send(Msg::Pasted(work(), moved)));
+                        spawn_answer(proxy, work, move |done| Msg::Pasted(id, done, moved));
                     }
-                    None => self.update(Msg::Pasted(work(), moved)),
+                    None => self.update(Msg::Pasted(id, work(), moved)),
                 }
             }
-            Msg::Pasted(result, moved) => {
+            Msg::Pasted(id, result, moved) => {
+                self.end(id);
                 self.reload();
                 match result {
                     Ok(done) => {
@@ -1195,9 +1276,10 @@ impl Files {
                 self.format = c.format;
                 let dir = self.dir.clone();
                 let what = quoted_or_count(&c.sources, "items");
-                self.background(format!("Compressing {what}…"), move || archive::compress(&c.sources, &dir, &c.name, c.format).map_err(|e| format!("Could not compress {what}: {e}")));
+                self.background(Job::Compress, format!("Compressing {what}…"), move || archive::compress(&c.sources, &dir, &c.name, c.format).map_err(|e| format!("Could not compress {what}: {e}")));
             }
-            Msg::Archived(result) => {
+            Msg::Archived(id, result) => {
+                self.end(id);
                 self.reload();
                 match result {
                     Ok(path) => {
@@ -1289,12 +1371,13 @@ impl Files {
                             }
                             Ok(done)
                         };
+                        let id = self.begin(Job::Copy);
                         match self.proxy.clone() {
                             Some(proxy) => {
                                 self.status = Some((Tone::Muted, "Working…".into()));
-                                std::thread::spawn(move || proxy.send(Msg::Dropped(work())));
+                                spawn_answer(proxy, work, move |done| Msg::Dropped(id, done));
                             }
-                            None => self.update(Msg::Dropped(work())),
+                            None => self.update(Msg::Dropped(id, work())),
                         }
                     }
                     Choice::Compress => {
@@ -1309,7 +1392,7 @@ impl Files {
                         }
                         let dir = self.dir.clone();
                         let what = quoted_or_count(&archives, "archives");
-                        self.background(format!("Extracting {what}…"), move || {
+                        self.background(Job::Extract, format!("Extracting {what}…"), move || {
                             let mut last = None;
                             for a in &archives {
                                 last = Some(archive::extract(a, &dir).map_err(|e| format!("Could not extract {}: {e}", quoted_or_count(std::slice::from_ref(a), "")))?);
@@ -2001,6 +2084,46 @@ mod tests {
         std::fs::create_dir_all(d.join("alpha")).unwrap();
         std::fs::write(d.join("notes.txt"), "hi").unwrap();
         d
+    }
+
+    #[test]
+    fn neotoolbox_can_ask_files_to_restart() {
+        use neo_desktop::control::Invocation;
+        assert!(matches!(commands().resolve(&Invocation::new("files.updates.restart")), Ok(Msg::Desktop(neo_desktop::DesktopMsg::Restart))));
+    }
+
+    #[test]
+    fn a_restart_waits_for_what_is_being_copied_moved_or_archived() {
+        assert_eq!(restart_hold(&[]), None, "nothing under way, nothing to wait for");
+        assert_eq!(restart_hold(&[Job::Copy]), Some("the copy finishes"));
+        assert_eq!(restart_hold(&[Job::Copy, Job::Copy]), Some("the copies finish"));
+        assert_eq!(restart_hold(&[Job::Move]), Some("the move finishes"));
+        assert_eq!(restart_hold(&[Job::Move, Job::Move]), Some("the moves finish"));
+        assert_eq!(restart_hold(&[Job::Compress]), Some("the archive is made"));
+        assert_eq!(restart_hold(&[Job::Compress, Job::Compress]), Some("the archives are made"));
+        assert_eq!(restart_hold(&[Job::Extract]), Some("the extraction finishes"));
+        assert_eq!(restart_hold(&[Job::Extract, Job::Extract]), Some("the extractions finish"));
+        assert_eq!(restart_hold(&[Job::Copy, Job::Extract]), Some("the file operations finish"));
+        // What is dropped from the folder showing is moved; anything else copied.
+        let root = temp_dir("restart-hold");
+        let here = root.clone();
+        assert_eq!(dropped_as(&[root.join("notes.txt")], &here), Job::Move);
+        assert_eq!(dropped_as(&[std::env::temp_dir().join("elsewhere.txt")], &here), Job::Copy);
+        assert_eq!(dropped_as(&[root.join("notes.txt"), std::env::temp_dir().join("elsewhere.txt")], &here), Job::Copy);
+        // Each piece of work is held from when it starts until its answer comes.
+        let mut f = Files::new(root.clone());
+        let copy = f.begin(Job::Copy);
+        let archive = f.begin(Job::Compress);
+        assert_eq!(f.restart_hold(), Some("the file operations finish"));
+        f.update(Msg::Dropped(copy, Ok(Default::default())));
+        assert_eq!(f.restart_hold(), Some("the archive is made"));
+        f.update(Msg::Archived(archive, Err("it went wrong".into())));
+        assert_eq!(f.restart_hold(), None, "a failure ends the work too");
+        // Without workers, as here, the work is done on the spot and nothing is left held.
+        f.update(Msg::Drop(root.join("alpha"), vec![root.join("notes.txt")]));
+        f.update(Msg::Choose(Choice::Duplicate));
+        assert!(f.jobs.is_empty(), "{:?}", f.jobs);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
