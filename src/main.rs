@@ -23,7 +23,7 @@ use neo::frp::Behavior;
 use neo::prelude::*;
 use neo::{Image, Inputs, Key, KeyEvent, Modifiers, Outputs, Point, Proxy, Reactive, Size};
 use neo_desktop::fs::{file_icon, friendly_time, home_dir, human_size, move_to_trash, natural_cmp, open_file, roots, user_dir};
-use neo_desktop::control::{Args, Commands, Shape};
+use neo_desktop::control::{Args, Commands, Effect, Reply, Shape};
 use neo_desktop::live::{Known, KnownExt, Live};
 use neo_desktop::reactive::Shared;
 use neo_desktop::ui::{nav_item, notice, section, split};
@@ -278,6 +278,9 @@ enum Msg {
     /// Do what a row of the context menu does, for the selection, or for
     /// this folder when nothing is selected.
     Act(Choice),
+    /// `files.shown`, answered through its reply with the folder and the
+    /// selection.
+    Shown(Reply),
     /// The Settings entry and panel every Neo app has.
     Desktop(neo_desktop::DesktopMsg),
 }
@@ -286,44 +289,77 @@ enum Msg {
 /// file, a hook, or `neo run files.…`.
 fn commands() -> Commands<Msg> {
     Commands::new("neo-files", "files")
-        .with("go", "PATH", "Goes to the folder PATH; given a file, to its folder with the file selected.", |a| Ok(Msg::Show(a.path(0)?)))
+        .with("go", "path: path", "Goes to the folder at the path; given a file, to its folder with the file selected.", |a| Ok(Msg::Show(a.path(0)?)))
+        .effect(Effect::Change)
         .add("home", "Goes to the home folder.", || Msg::Go(home_dir()))
+        .effect(Effect::Change)
         .add("back", "Goes back to the folder shown before.", || Msg::Back)
+        .effect(Effect::Change)
         .add("forward", "Goes forward again after going back.", || Msg::Forward)
+        .effect(Effect::Change)
         .add("up", "Goes to the folder this one is in.", || Msg::Up)
+        .effect(Effect::Change)
         .add("open", "Opens what is selected: a folder is gone into, a file opened in its app.", || Msg::Open)
+        .effect(Effect::Change)
         .add("select.next", "Selects the entry after the one selected.", || Msg::Select(1))
+        .effect(Effect::Change)
         .add("select.previous", "Selects the entry before the one selected.", || Msg::Select(-1))
+        .effect(Effect::Change)
         .add("select.all", "Selects everything shown.", || Msg::SelectAll)
-        .with("search", "TEXT", "Shows only the entries whose names have TEXT in them.", |a| Ok(Msg::Query(a.text(0)?)))
+        .effect(Effect::Change)
+        .with("search", "text: text", "Shows only the entries whose names have the text in them.", |a| Ok(Msg::Query(a.text(0)?)))
+        .effect(Effect::Change)
         .add("search.clear", "Shows every entry again.", || Msg::Query(String::new()))
+        .effect(Effect::Change)
         .add("hidden", "Shows hidden files, or hides them again.", || Msg::Hidden)
-        .with("sort", "name|size|modified|created", "Sorts by that; sorting by what it is sorted by already turns the order round.", |a| Ok(Msg::Sort(sort_by(a)?)))
-        .with("view", "list|compact|grid", "Shows the folder as a list, a compact list or a grid of thumbnails, and remembers it for the folder.", |a| {
+        .effect(Effect::Change)
+        .with("sort", "by: name|size|modified|created", "Sorts by that; sorting by what it is sorted by already turns the order round.", |a| Ok(Msg::Sort(sort_by(a)?)))
+        .effect(Effect::Change)
+        // “list” can't come first: the toolkit would read it as `list T`.
+        .with("view", "mode: grid|list|compact", "Shows the folder as a grid of thumbnails, a list or a compact list, and remembers it for the folder.", |a| {
             let name = a.text(0)?;
             ViewMode::from_name(&name).map(Msg::View).ok_or_else(|| format!("files.view takes list, compact or grid, not “{name}”"))
         })
+        .effect(Effect::Change)
         .add("new-folder", "Makes a new folder here, asking for its name.", || Msg::NewFolder)
+        .effect(Effect::Change)
         .add("rename", "Renames the selected entry, asking for the new name.", || Msg::Rename)
+        .effect(Effect::Change)
         .add("duplicate", "Makes a copy of each selected entry beside it.", || Msg::Act(Choice::Duplicate))
+        .effect(Effect::Change)
         .add("cut", "Puts the selected entries on the clipboard, to be moved where they are pasted.", || Msg::Clip { cut: true })
+        .effect(Effect::Change)
         .add("copy", "Puts the selected entries on the clipboard, to be copied where they are pasted.", || Msg::Clip { cut: false })
+        .effect(Effect::Change)
         .add("paste", "Pastes the files on the clipboard into this folder.", || Msg::Paste(None))
+        .effect(Effect::Change)
         .add("compress", "Asks for a name and a format, and puts the selected entries in an archive.", || Msg::Act(Choice::Compress))
+        .effect(Effect::Change)
         .add("extract", "Takes out what is in the selected archives, beside them.", || Msg::Act(Choice::Extract))
+        .effect(Effect::Change)
         .add("copy-path", "Puts the paths of the selected entries, or of this folder, on the clipboard.", || Msg::Act(Choice::CopyPath))
+        .effect(Effect::Change)
         .add("trash", "Moves the selected entries to the Trash.", || Msg::Trash)
+        .effect(Effect::Change)
         .add("bookmark", "Puts the selected folder, or this one, in the sidebar, or takes it out.", || Msg::Act(Choice::Bookmark))
+        .effect(Effect::Change)
         .add("terminal", "Opens a terminal in the selected folder, or in this one.", || Msg::Act(Choice::Terminal))
+        .effect(Effect::Change)
         .add("code", "Opens the selected entry, or this folder, in NeoCode.", || Msg::Act(Choice::Code))
+        .effect(Effect::Change)
         .add("disk", "Shows what is using the space in the selected folder, or in this one, in NeoDisk.", || Msg::Act(Choice::Disk))
+        .effect(Effect::Change)
         .add("properties", "Shows the Properties of the selected entry, or of this folder.", || Msg::Act(Choice::Properties))
+        .effect(Effect::Change)
         .add("properties.close", "Closes the Properties.", || Msg::CloseProps)
-        .event("folder-shown", "path", "A folder was shown: the one Files started in, or one gone to.")
-        .event("opened", "path", "A file was opened in its app.")
-        .event("folder-created", "path", "A new folder was made and named.")
-        .event("renamed", "from, path", "An entry was renamed from one path to another.")
-        .event("trashed", "path", "An entry was moved to the Trash, one event each.")
+        .effect(Effect::Change)
+        .query("shown", "", "{folder: path, selected: list path}", "The folder shown, and the paths of the entries selected in it, in the order they were chosen.", |_, reply| Ok(Msg::Shown(reply)))
+        .effect(Effect::Read)
+        .event("folder-shown", "path: path", "A folder was shown: the one Files started in, or one gone to.")
+        .event("opened", "path: path", "A file was opened in its app.")
+        .event("folder-created", "path: path", "A new folder was made and named.")
+        .event("renamed", "from: path, path: path", "An entry was renamed from one path to another.")
+        .event("trashed", "path: path", "An entry was moved to the Trash, one event each.")
         .desktop(Msg::Desktop)
 }
 
@@ -1430,6 +1466,7 @@ impl Files {
                     }
                 }
             }
+            Msg::Shown(reply) => reply.send(json!({ "folder": self.dir, "selected": self.selected })),
             // The settings panel's own, handled with the desktop.
             Msg::Desktop(_) => {}
         }
@@ -2089,7 +2126,7 @@ mod tests {
     #[test]
     fn neotoolbox_can_ask_files_to_restart() {
         use neo_desktop::control::Invocation;
-        assert!(matches!(commands().resolve(&Invocation::new("files.updates.restart")), Ok(Msg::Desktop(neo_desktop::DesktopMsg::Restart))));
+        assert!(matches!(commands().resolve(&Invocation::new("files.updates.restart")), Ok(Msg::Desktop(neo_desktop::DesktopMsg::RestartNow))));
     }
 
     #[test]
@@ -2133,6 +2170,46 @@ mod tests {
         for info in all.commands().filter(|i| i.args.is_empty()) {
             assert!(all.resolve(&Invocation::new(&info.name)).is_ok(), "{} does not resolve", info.name);
         }
+    }
+
+    #[test]
+    fn every_command_says_its_types_and_what_it_does() {
+        let all = commands();
+        for info in all.commands() {
+            assert!(info.params.is_some(), "{} has no types", info.name);
+            assert!(info.effect.is_some(), "{} does not say what it does", info.name);
+        }
+        for event in all.events() {
+            assert!(event.params.iter().all(|p| p.ty != neo_desktop::control::Type::Any), "{} has a field with no type", event.name);
+        }
+    }
+
+    #[test]
+    fn a_typed_command_refuses_a_bad_argument_with_a_reason() {
+        use neo_desktop::control::Invocation;
+        let all = commands();
+        let run = |v: serde_json::Value| all.resolve(&Invocation::from_value(&v).unwrap());
+        let why = run(json!(["files.view", "tiles"])).expect_err("tiles is not a view");
+        assert!(why.contains("argument 1 (mode) should be one of grid, list or compact"), "{why}");
+        let why = run(json!(["files.sort", "colour"])).expect_err("colour is not an order");
+        assert!(why.contains("argument 1 (by) should be one of name, size, modified or created"), "{why}");
+        let why = run(json!(["files.go"])).expect_err("files.go needs a path");
+        assert!(why.contains("needs a path as its argument 1 (path)"), "{why}");
+        let why = run(json!(["files.home", "somewhere"])).expect_err("files.home takes nothing");
+        assert!(why.contains("takes no arguments"), "{why}");
+    }
+
+    #[test]
+    fn the_shown_query_answers_with_the_folder_and_what_is_selected() {
+        use neo_desktop::control::Invocation;
+        let root = temp_dir("query-shown");
+        let mut h = running(Files::new(root.clone()));
+        h.app_mut().send(Msg::Click(root.join("notes.txt"), Modifiers::default()));
+        let (m, answer) = h.app().handle().shared.control.with(|c| c.commands().resolve_asking(&Invocation::new("files.shown"))).unwrap();
+        h.app_mut().send(m);
+        let got = answer.expect("files.shown is a query").wait().unwrap();
+        assert_eq!(got, json!({ "folder": root, "selected": [root.join("notes.txt")] }));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
