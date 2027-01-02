@@ -1568,6 +1568,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest 0.10.7",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1710,8 +1720,8 @@ dependencies = [
 
 [[package]]
 name = "neo"
-version = "0.1.9"
-source = "git+https://github.com/neo-desk/toolkit?rev=2a8a9e8882bb12a7c87607c21c3a243da27c2f95#2a8a9e8882bb12a7c87607c21c3a243da27c2f95"
+version = "0.1.10"
+source = "git+https://github.com/neo-desk/toolkit?rev=1c326adaabf6bdb927f5ca332cc436682a124d65#1c326adaabf6bdb927f5ca332cc436682a124d65"
 dependencies = [
  "armature",
  "armature-render",
@@ -1720,15 +1730,20 @@ dependencies = [
 
 [[package]]
 name = "neo-desktop"
-version = "0.1.9"
-source = "git+https://github.com/neo-desk/toolkit?rev=2a8a9e8882bb12a7c87607c21c3a243da27c2f95#2a8a9e8882bb12a7c87607c21c3a243da27c2f95"
+version = "0.1.10"
+source = "git+https://github.com/neo-desk/toolkit?rev=1c326adaabf6bdb927f5ca332cc436682a124d65#1c326adaabf6bdb927f5ca332cc436682a124d65"
 dependencies = [
  "chrono",
  "flate2",
  "gethostname",
  "image",
  "interprocess",
+ "libc",
+ "md-5",
  "neo",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "resvg",
  "serde_json",
  "sha2 0.10.9",
@@ -1738,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "neo-files"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "arboard",
  "armature",
@@ -1760,16 +1775,16 @@ dependencies = [
 
 [[package]]
 name = "neo-theme"
-version = "0.1.9"
-source = "git+https://github.com/neo-desk/toolkit?rev=2a8a9e8882bb12a7c87607c21c3a243da27c2f95#2a8a9e8882bb12a7c87607c21c3a243da27c2f95"
+version = "0.1.10"
+source = "git+https://github.com/neo-desk/toolkit?rev=1c326adaabf6bdb927f5ca332cc436682a124d65#1c326adaabf6bdb927f5ca332cc436682a124d65"
 dependencies = [
  "armature-render",
 ]
 
 [[package]]
 name = "neo-xtask"
-version = "0.1.9"
-source = "git+https://github.com/neo-desk/toolkit?rev=2a8a9e8882bb12a7c87607c21c3a243da27c2f95#2a8a9e8882bb12a7c87607c21c3a243da27c2f95"
+version = "0.1.10"
+source = "git+https://github.com/neo-desk/toolkit?rev=1c326adaabf6bdb927f5ca332cc436682a124d65#1c326adaabf6bdb927f5ca332cc436682a124d65"
 dependencies = [
  "armature-render",
  "neo-desktop",
@@ -2610,7 +2625,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4174,7 +4189,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "neo-theme",
  "neo-xtask",
@@ -4321,7 +4336,7 @@ dependencies = [
  "memchr",
  "nix",
  "typed-path",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
  "zstd",
 ]

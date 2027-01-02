@@ -42,7 +42,7 @@ resolver = "3"
 members = ["xtask"]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/neo-desk/files"
@@ -51,10 +51,10 @@ repository = "https://github.com/neo-desk/files"
 # once the toolkit has one).
 # To work on both side by side, see `.cargo/local.toml.example`.
 [workspace.dependencies]
-neo = { git = "https://github.com/neo-desk/toolkit", rev = "2a8a9e8882bb12a7c87607c21c3a243da27c2f95" }
-neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "2a8a9e8882bb12a7c87607c21c3a243da27c2f95" }
-neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "2a8a9e8882bb12a7c87607c21c3a243da27c2f95" }
-neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "2a8a9e8882bb12a7c87607c21c3a243da27c2f95" }
-neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "2a8a9e8882bb12a7c87607c21c3a243da27c2f95" }
+neo = { git = "https://github.com/neo-desk/toolkit", rev = "1c326adaabf6bdb927f5ca332cc436682a124d65" }
+neo-theme = { git = "https://github.com/neo-desk/toolkit", rev = "1c326adaabf6bdb927f5ca332cc436682a124d65" }
+neo-desktop = { git = "https://github.com/neo-desk/toolkit", rev = "1c326adaabf6bdb927f5ca332cc436682a124d65" }
+neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "1c326adaabf6bdb927f5ca332cc436682a124d65" }
+neo-xtask = { git = "https://github.com/neo-desk/toolkit", rev = "1c326adaabf6bdb927f5ca332cc436682a124d65" }
 armature-render = { git = "https://github.com/mcdearman/armature", rev = "720edff295863653667e0eab42b624fd60949c97" }
 armature = { git = "https://github.com/mcdearman/armature", rev = "720edff295863653667e0eab42b624fd60949c97" }
