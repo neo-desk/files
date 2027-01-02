@@ -160,6 +160,32 @@ pub fn save_views(file: &Path, views: &[(PathBuf, String)]) -> std::io::Result<(
     std::fs::write(file, text)
 }
 
+/// Files' own preferences, kept between runs: `key = value` lines.
+pub fn prefs_file() -> PathBuf {
+    neo_desktop::config_dir().join("apps").join("files-prefs")
+}
+
+/// Whether file extensions are shown, as kept; `None` if never set.
+pub fn load_show_extensions(file: &Path) -> Option<bool> {
+    let text = std::fs::read_to_string(file).ok()?;
+    text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "extensions").and_then(|(_, v)| match v.trim() {
+        "show" => Some(true),
+        "hide" => Some(false),
+        _ => None,
+    })
+}
+
+pub fn save_show_extensions(file: &Path, show: bool) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Other lines, should there come to be any, are kept.
+    let old = std::fs::read_to_string(file).unwrap_or_default();
+    let mut text: String = old.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != "extensions")).map(|l| format!("{l}\n")).collect();
+    text.push_str(&format!("extensions = {}\n", if show { "show" } else { "hide" }));
+    std::fs::write(file, text)
+}
+
 /// A picture of a video, as a file: from the cache if it has been made
 /// for this file as it is now, otherwise made and kept. `None` where
 /// nothing on this computer can make one.
@@ -221,6 +247,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn whether_extensions_are_shown_is_kept() {
+        let dir = scratch("prefs");
+        let file = dir.join("apps/files-prefs");
+        assert_eq!(load_show_extensions(&file), None, "never set");
+        save_show_extensions(&file, false).unwrap();
+        assert_eq!(load_show_extensions(&file), Some(false));
+        std::fs::write(&file, "other = 1\nextensions = hide\n").unwrap();
+        save_show_extensions(&file, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "other = 1\nextensions = show\n");
+        assert_eq!(load_show_extensions(&file), Some(true));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

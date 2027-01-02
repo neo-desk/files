@@ -86,6 +86,11 @@ struct Files {
     last_click: Option<(PathBuf, Instant)>,
     query: String,
     show_hidden: bool,
+    /// Whether names keep their extensions, or hide them as Explorer and
+    /// Finder do by default.
+    show_extensions: bool,
+    /// Where that is kept. Tests keep it nowhere unless they say where.
+    prefs_file: Option<PathBuf>,
     sort: SortBy,
     descending: bool,
     naming: Option<Naming>,
@@ -250,6 +255,8 @@ enum Msg {
     Thumb(PathBuf, Option<Image>),
     /// A worker read the system's icon kept under this key, at this side.
     Icon(String, u32, Option<Image>),
+    /// Show names with their extensions, or without.
+    ShowExtensions(bool),
     /// A worker finished adding up what a folder holds.
     Measured(PathBuf, Option<u64>),
     /// Take a folder out of the sidebar.
@@ -393,9 +400,12 @@ enum ViewMode {
 /// A picture's thumbnail for the grid.
 /// A video's thumbnail: the frame, with a border round it and a play sign
 /// in the middle.
+/// A document's page is drawn the same with no play sign: the border
+/// keeps a white page from melting into a light window.
 struct VideoMark {
     picture: [Element<Msg>; 1],
     glyph: Option<neo::TextLayout>,
+    play: bool,
 }
 
 impl neo::Widget<Msg> for VideoMark {
@@ -420,6 +430,9 @@ impl neo::Widget<Msg> for VideoMark {
         cx.scene.push_layer();
         // The frame's edge, square as the frame is.
         cx.scene.fill(b, 0.0, neo::Color::TRANSPARENT, Some((1.0, p.line)));
+        if !self.play {
+            return;
+        }
         // The play sign as Neo's own primary button: the accent, with the
         // sign in the colour that goes on it.
         let side = 30.0;
@@ -473,9 +486,27 @@ const GRID_ICON: f32 = 64.0;
 /// box, so it stays sharp on high-density screens.
 const THUMB_SIDE: u32 = 224;
 
+/// Documents the system can make a picture of, as Explorer and Finder
+/// show them: a PDF's first page, a drawing, a slide.
+const DOCUMENT_EXTENSIONS: &[&str] = &["pdf", "epub", "svg", "psd", "xcf", "kra", "ora", "ai", "eps", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "odg", "key", "pages", "numbers", "stl", "3mf", "blend", "cbz", "cr2", "nef", "arw", "dng"];
+
+/// Whether a file is shown in the grid by a picture of itself.
+fn has_thumbnail(path: &Path) -> bool {
+    [neo_desktop::fs::IMAGE_EXTENSIONS, neo_desktop::fs::VIDEO_EXTENSIONS, DOCUMENT_EXTENSIONS].iter().any(|kinds| neo_desktop::fs::has_extension(path, kinds))
+}
+
+/// A file's thumbnail: a picture shrunk, a video's frame, or the system's
+/// of a document, or of a picture Files cannot read itself (HEIC, AVIF).
+fn thumbnail(path: &Path) -> Option<Image> {
+    if neo_desktop::fs::has_extension(path, DOCUMENT_EXTENSIONS) {
+        return neo_desktop::icons::thumbnail(path, THUMB_SIDE);
+    }
+    read_thumbnail(path).or_else(|| if neo_desktop::fs::has_extension(path, neo_desktop::fs::VIDEO_EXTENSIONS) { None } else { neo_desktop::icons::thumbnail(path, THUMB_SIDE) })
+}
+
 /// Reads a picture and shrinks it to thumbnail size, turned the way the
 /// camera recorded it should be shown.
-fn thumbnail(path: &Path) -> Option<Image> {
+fn read_thumbnail(path: &Path) -> Option<Image> {
     use image::{DynamicImage, ImageDecoder, ImageReader};
     // A video is shown by a frame of it, made by the system and kept.
     let frame = neo_desktop::fs::has_extension(path, neo_desktop::fs::VIDEO_EXTENSIONS).then(|| folders::video_frame(path, &folders::frames_dir(), THUMB_SIDE * 2));
@@ -556,6 +587,8 @@ impl Files {
             last_click: None,
             query: String::new(),
             show_hidden: false,
+            show_extensions: true,
+            prefs_file: (!cfg!(test)).then(folders::prefs_file),
             sort: SortBy::Name,
             descending: false,
             naming: None,
@@ -589,6 +622,10 @@ impl Files {
         };
         if let Some(file) = &f.bookmarks_file {
             f.bookmarks = folders::load_bookmarks(file);
+        }
+        if let Some(file) = &f.prefs_file {
+            // Hidden where the system's own file manager hides them.
+            f.show_extensions = folders::load_show_extensions(file).unwrap_or(!cfg!(any(windows, target_os = "macos")));
         }
         if let Some(file) = &f.views_file {
             f.views = folders::load_views(file).into_iter().filter_map(|(path, view)| Some((path, ViewMode::from_name(&view)?))).collect();
@@ -658,7 +695,7 @@ impl Files {
         }
         let Some(queue) = self.thumb_queue.clone() else { return };
         let visit = self.visit.load(std::sync::atomic::Ordering::Relaxed);
-        let wanted: Vec<PathBuf> = self.visible().iter().take(MAX_ROWS).filter(|e| !e.dir && (neo_desktop::fs::has_extension(&e.path, neo_desktop::fs::IMAGE_EXTENSIONS) || neo_desktop::fs::has_extension(&e.path, neo_desktop::fs::VIDEO_EXTENSIONS))).map(|e| e.path.clone()).filter(|p| !self.thumbs.contains_key(p)).collect();
+        let wanted: Vec<PathBuf> = self.visible().iter().take(MAX_ROWS).filter(|e| !e.dir && has_thumbnail(&e.path)).map(|e| e.path.clone()).filter(|p| !self.thumbs.contains_key(p)).collect();
         for path in wanted {
             self.thumbs.insert(path.clone(), Thumb::Loading);
             let _ = queue.send((visit, path));
@@ -929,13 +966,33 @@ impl Reactive for FilesApp {
 
         // How many tiles fit in a row follows the window's width.
         let width = io.geometry.map(|g| g.frame.w).hold(1040.0);
-        let content = files.map_with(&width, |f, width| f.content(width));
-        let mut out = Outputs::new(shared.with_settings(&content, "Files Settings", Msg::Desktop));
+        // The settings panel: Files' own rows, then every app's.
+        let content = files.map_with(&width, |f, width| (f.content(width), f.settings_rows()));
+        let desktop = shared.desktop.clone();
+        let panel = shared.desktop.map(|_| ()).zip(&content, move |(), (view, rows)| desktop.with(|d| d.with_settings(view, "Files Settings", Msg::Desktop, rows)));
+        let mut out = Outputs::new(panel);
         out.title = files.map(|f| f.title());
         out.window = WindowSettings { size: Size::new(1040.0, 680.0), min_size: Some(Size::new(640.0, 400.0)), app_id: Some("org.neo.Files".into()), ..Default::default() };
         out.on_key = shared.on_key(keys);
         shared.dress(&mut out, &io, Msg::Desktop);
         (out, Running { files, width, shared })
+    }
+}
+
+/// The name an entry is shown by: without its extension where those are
+/// hidden, as Explorer and Finder do. A folder, a name that is all
+/// extension (`.bashrc`) and an ending that is no kind of file (`v1.2`)
+/// keep theirs.
+fn shown_name(name: &str, dir: bool, show_extensions: bool) -> String {
+    if show_extensions || dir {
+        return name.to_owned();
+    }
+    match name.rfind('.') {
+        Some(i) if i > 0 && {
+            let ext = &name[i + 1..];
+            (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) && ext.chars().any(|c| c.is_ascii_alphabetic())
+        } => name[..i].to_owned(),
+        _ => name.to_owned(),
     }
 }
 
@@ -948,6 +1005,11 @@ fn valid_name(name: &str) -> std::io::Result<&str> {
 }
 
 impl Files {
+    /// Files' own rows in its settings panel.
+    fn settings_rows(&self) -> Vec<Element<Msg>> {
+        vec![neo_desktop::ui::setting("File extensions", "Show the ending that says what kind each file is, as in Report.pdf, or hide it as Explorer and Finder do.", toggle(self.show_extensions, Msg::ShowExtensions))]
+    }
+
     fn title(&self) -> String {
         let name = self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.dir.display().to_string());
         format!("{name} — Files")
@@ -1221,6 +1283,14 @@ impl Files {
                 }
             }
             Msg::Icon(key, side, icon) => self.file_icons.answer(key, side, icon),
+            Msg::ShowExtensions(show) => {
+                self.show_extensions = show;
+                if let Some(file) = &self.prefs_file
+                    && let Err(e) = folders::save_show_extensions(file, show)
+                {
+                    self.status = Some((Tone::Bad, format!("Could not remember that: {e}")));
+                }
+            }
             Msg::Measured(path, size) => {
                 // A folder that could not be read keeps any size known before.
                 match size {
@@ -1797,7 +1867,7 @@ impl Files {
         let when = e.modified.map(friendly_time).unwrap_or_default();
         let created = e.created.map(friendly_time).unwrap_or_else(|| "—".into());
         let faded = if e.hidden() || self.cut.contains(&e.path) { Tone::Muted } else { Tone::Inherit };
-        let name = text(e.name.clone()).no_wrap().tone(faded).width(Length::Fill);
+        let name = text(shown_name(&e.name, e.dir, self.show_extensions)).no_wrap().tone(faded).width(Length::Fill);
         let content = row()
             .spacing(12.0)
             .align(Align::Center)
@@ -1818,7 +1888,13 @@ impl Files {
         let preview: Element<Msg> = match self.thumbs.get(&e.path) {
             // A video's frame is marked as one: a border round it and a
             // play sign over it, so it is not taken for a picture.
-            Some(Thumb::Ready(image)) if neo_desktop::fs::has_extension(&e.path, neo_desktop::fs::VIDEO_EXTENSIONS) => Element::new(VideoMark { picture: [picture(image).fit(Fit::Cover).width(108.0).height(84.0).into()], glyph: None }),
+            Some(Thumb::Ready(image)) if neo_desktop::fs::has_extension(&e.path, neo_desktop::fs::VIDEO_EXTENSIONS) => Element::new(VideoMark { picture: [picture(image).fit(Fit::Cover).width(108.0).height(84.0).into()], glyph: None, play: true }),
+            // A document's page, at its own shape, edged.
+            Some(Thumb::Ready(image)) if neo_desktop::fs::has_extension(&e.path, DOCUMENT_EXTENSIONS) => {
+                let scale = (108.0 / image.width().max(1) as f32).min(84.0 / image.height().max(1) as f32);
+                let (w, h) = ((image.width() as f32 * scale).round(), (image.height() as f32 * scale).round());
+                Element::new(VideoMark { picture: [picture(image).width(w).height(h).into()], glyph: None, play: false })
+            }
             Some(Thumb::Ready(image)) => picture(image).width(108.0).height(84.0).into(),
             _ => self.entry_picture(e, 44.0, GRID_ICON, file_icons::GRID_SIDE),
         };
@@ -1828,7 +1904,7 @@ impl Files {
             .align(Align::Center)
             .width(Length::Fill)
             .push(container(preview).width(108.0).height(84.0).center())
-            .push(text(e.name.clone()).role(TextRole::Caption).tone(faded).no_wrap().align(Align::Center).width(Length::Fill));
+            .push(text(shown_name(&e.name, e.dir, self.show_extensions)).role(TextRole::Caption).tone(faded).max_lines(if selected { 6 } else { 2 }).align(Align::Center).width(Length::Fill));
         let clicked = e.path.clone();
         let button = Button::new(content).kind(ButtonKind::Ghost).selected(selected).padding([8.0, 8.0]).width(TILE_W).on_press_with(move |modifiers| Msg::Click(clicked.clone(), modifiers));
         self.entry_area(e, button)
@@ -2056,16 +2132,36 @@ fn with_files<R>(h: &neo::testing::ReactiveHarness<FilesApp>, f: impl FnOnce(&Fi
     h.app().handle().files.with(f)
 }
 
+/// A one-page PDF with a heading bar and lines of "text", for a thumbnail.
+fn sample_pdf() -> Vec<u8> {
+    let page = "0.2 0.45 0.85 rg 40 700 515 70 re f 0.6 0.6 0.6 rg 40 640 400 14 re f 40 610 480 14 re f 40 580 350 14 re f 40 550 450 14 re f 0.9 0.5 0.2 rg 40 300 240 200 re f";
+    let objects = ["<< /Type /Catalog /Pages 2 0 R >>".to_owned(), "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(), "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>".to_owned(), format!("<< /Length {} >>\nstream\n{page}\nendstream", page.len())];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![];
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+    for o in offsets {
+        out.extend(format!("{o:010} 00000 n \n").bytes());
+    }
+    out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).bytes());
+    out
+}
+
 /// A folder of files of many kinds, for the pictures of their icons: with
 /// programs of the system's own copied in where it has them, so their
 /// own icons show.
 fn icon_samples(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir.join("Projects")).expect("create samples");
-    for (name, body) in [("Notes.txt", "notes"), ("Budget.csv", "a,b"), ("main.rs", "fn main() {}"), ("Report.pdf", "%PDF-1.4"), ("index.html", "<p>"), ("Song.mp3", ""), ("Backup.zip", ""), ("Slides.pptx", ""), ("Letter.docx", ""), ("setup.sh", "#!/bin/sh")] {
+    for (name, body) in [("Notes.txt", "notes"), ("Budget.csv", "a,b"), ("main.rs", "fn main() {}"), ("index.html", "<p>"), ("Song.mp3", ""), ("Backup.zip", ""), ("Slides.pptx", ""), ("Letter.docx", ""), ("Quarterly report for the board, the final version.docx", ""), ("setup.sh", "#!/bin/sh")] {
         std::fs::write(dir.join(name), body).expect("write sample");
     }
     image::RgbaImage::from_fn(320, 200, |x, y| image::Rgba([(x % 255) as u8, (y % 255) as u8, 180, 255])).save(dir.join("Photo.png")).expect("write sample");
+    std::fs::write(dir.join("Report.pdf"), sample_pdf()).expect("write sample");
     #[cfg(windows)]
     for program in ["notepad.exe", "mspaint.exe", "regedit.exe"] {
         let windir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows"));
@@ -2126,8 +2222,10 @@ fn snapshots(dir: PathBuf) {
     // list, as Explorer, Finder and the Linux file managers show them.
     let mixed = std::env::temp_dir().join(format!("neo-files-icons-{}", std::process::id()));
     icon_samples(&mixed);
-    for (name, view, scheme) in [("files-icons-grid", ViewMode::Grid, neo_desktop::SchemePref::Dark), ("files-icons-list", ViewMode::List, neo_desktop::SchemePref::Light)] {
-        let mut h = harness(Files::new(mixed.clone()), scheme);
+    for (name, view, scheme, extensions) in [("files-icons-grid", ViewMode::Grid, neo_desktop::SchemePref::Dark, true), ("files-icons-list", ViewMode::List, neo_desktop::SchemePref::Light, true), ("files-icons-no-extensions", ViewMode::Grid, neo_desktop::SchemePref::Light, false)] {
+        let mut files = Files::new(mixed.clone());
+        files.show_extensions = extensions;
+        let mut h = harness(files, scheme);
         h.app_mut().send(Msg::View(view));
         for _ in 0..400 {
             if with_files(&h, |f| f.file_icons.settled() && f.thumbs.values().all(|t| *t != Thumb::Loading)) {
@@ -2209,6 +2307,42 @@ mod tests {
         std::fs::create_dir_all(d.join("alpha")).unwrap();
         std::fs::write(d.join("notes.txt"), "hi").unwrap();
         d
+    }
+
+    #[test]
+    fn extensions_are_hidden_as_explorer_hides_them_and_kept_where_they_say_nothing() {
+        assert_eq!(shown_name("ChatGPT Installer.exe", false, false), "ChatGPT Installer");
+        assert_eq!(shown_name("ChatGPT Installer.exe", false, true), "ChatGPT Installer.exe", "shown when asked");
+        assert_eq!(shown_name("site.tar.gz", false, false), "site.tar", "only the last");
+        assert_eq!(shown_name("Photos.2024", true, false), "Photos.2024", "folders keep theirs");
+        assert_eq!(shown_name(".bashrc", false, false), ".bashrc", "all extension");
+        assert_eq!(shown_name("v1.2", false, false), "v1.2", "a number is no kind of file");
+        assert_eq!(shown_name("notes.", false, false), "notes.");
+        assert_eq!(shown_name("archive.verylongext", false, false), "archive.verylongext");
+    }
+
+    #[test]
+    fn hiding_extensions_leaves_renaming_the_whole_name_and_is_kept() {
+        let root = std::env::temp_dir().join(format!("neo-files-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("ChatGPT Installer.exe"), "x").unwrap();
+        let mut f = Files::new(root.clone());
+        f.prefs_file = Some(root.join("kept/files-prefs"));
+        f.update(Msg::ShowExtensions(false));
+        assert!(!f.show_extensions);
+        assert_eq!(folders::load_show_extensions(&root.join("kept/files-prefs")), Some(false));
+        f.update(Msg::Click(root.join("ChatGPT Installer.exe"), Modifiers::default()));
+        f.update(Msg::Rename);
+        assert!(matches!(&f.naming, Some(Naming::Rename { name, .. }) if name == "ChatGPT Installer.exe"), "the whole name is edited");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn documents_have_thumbnails_and_programs_do_not() {
+        assert!(has_thumbnail(Path::new("a/Report.PDF")));
+        assert!(has_thumbnail(Path::new("a/photo.heic")));
+        assert!(!has_thumbnail(Path::new("a/ChatGPT Installer.exe")));
     }
 
     #[test]
