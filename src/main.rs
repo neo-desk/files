@@ -504,7 +504,7 @@ fn thumbnail(path: &Path) -> Option<Image> {
     if neo_desktop::fs::has_extension(path, DOCUMENT_EXTENSIONS) {
         return neo_desktop::icons::thumbnail(path, THUMB_SIDE);
     }
-    read_thumbnail(path).or_else(|| if neo_desktop::fs::has_extension(path, neo_desktop::fs::VIDEO_EXTENSIONS) { None } else { neo_desktop::icons::thumbnail(path, THUMB_SIDE) })
+    read_thumbnail(path).or_else(|| neo_desktop::fs::has_extension(path, neo_desktop::fs::IMAGE_EXTENSIONS).then(|| neo_desktop::icons::thumbnail(path, THUMB_SIDE)).flatten())
 }
 
 /// Reads a picture and shrinks it to thumbnail size, turned the way the
