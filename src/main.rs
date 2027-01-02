@@ -12,6 +12,7 @@
 
 mod archive;
 mod clip;
+mod file_icons;
 mod folders;
 mod props;
 
@@ -95,6 +96,8 @@ struct Files {
     proxy: Option<Proxy<Msg>>,
     view: ViewMode,
     thumbs: std::collections::HashMap<PathBuf, Thumb>,
+    /// The system's icons for the files shown, read by workers.
+    file_icons: file_icons::Icons,
     /// Pictures waiting for the thumbnail worker, tagged with the folder
     /// visit they belong to.
     thumb_queue: Option<std::sync::mpsc::Sender<(u64, PathBuf)>>,
@@ -245,6 +248,8 @@ enum Msg {
     View(ViewMode),
     /// The worker finished a thumbnail, or found the file is not a picture.
     Thumb(PathBuf, Option<Image>),
+    /// A worker read the system's icon kept under this key, at this side.
+    Icon(String, u32, Option<Image>),
     /// A worker finished adding up what a folder holds.
     Measured(PathBuf, Option<u64>),
     /// Take a folder out of the sidebar.
@@ -462,6 +467,8 @@ enum Thumb {
 /// Width of a grid tile and the space between tiles.
 const TILE_W: f32 = 132.0;
 const TILE_GAP: f32 = 6.0;
+/// The size the system's icon of a file is drawn at in a tile, in points.
+const GRID_ICON: f32 = 64.0;
 /// The longest side of a thumbnail, in pixels. Twice the tile's picture
 /// box, so it stays sharp on high-density screens.
 const THUMB_SIDE: u32 = 224;
@@ -557,6 +564,7 @@ impl Files {
             proxy: None,
             view: ViewMode::List,
             thumbs: Default::default(),
+            file_icons: Default::default(),
             thumb_queue: None,
             visit: Default::default(),
             sizes: Default::default(),
@@ -603,6 +611,7 @@ impl Files {
                     self.view = self.view_for(&dir);
                     // Thumbnails belong to the folder; drop them and any still queued.
                     self.thumbs.clear();
+                    self.file_icons.moved();
                     self.visit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.selected.clear();
                     self.anchor = None;
@@ -613,6 +622,7 @@ impl Files {
                 self.dir = dir;
                 self.status = None;
                 self.request_thumbs();
+                self.request_icons();
                 self.request_sizes();
             }
             Err(e) => self.status = Some((Tone::Bad, format!("Could not open {}: {e}", dir.display()))),
@@ -628,6 +638,16 @@ impl Files {
         if self.dir == dir {
             self.back.push(from);
             self.forward.clear();
+        }
+    }
+
+    /// Asks the workers for the system's icons of the entries shown, at
+    /// the size the view draws them.
+    fn request_icons(&mut self) {
+        let side = if self.view == ViewMode::Grid { file_icons::GRID_SIDE } else { file_icons::LIST_SIDE };
+        let wanted: Vec<(PathBuf, bool)> = self.visible().iter().take(MAX_ROWS).map(|e| (e.path.clone(), e.dir)).collect();
+        for (path, dir) in wanted {
+            self.file_icons.want(&path, dir, side);
         }
     }
 
@@ -955,7 +975,9 @@ impl Files {
             }
         });
         self.thumb_queue = Some(tx);
+        self.file_icons.start(proxy.clone(), Msg::Icon);
         self.request_thumbs();
+        self.request_icons();
         // A few workers add up folders, each taking the next one waiting, so
         // one huge folder does not hold up the rest.
         let (tx, rx) = std::sync::mpsc::channel::<(u64, PathBuf)>();
@@ -1073,10 +1095,12 @@ impl Files {
             Msg::Query(q) => {
                 self.query = q;
                 self.request_thumbs();
+                self.request_icons();
             }
             Msg::Hidden => {
                 self.show_hidden = !self.show_hidden;
                 self.request_thumbs();
+                self.request_icons();
             }
             Msg::Sort(s) => {
                 if self.sort == s {
@@ -1188,6 +1212,7 @@ impl Files {
                     }
                 }
                 self.request_thumbs();
+                self.request_icons();
             }
             Msg::Thumb(path, image) => {
                 // Only for a picture still wanted: the folder may have changed.
@@ -1195,6 +1220,7 @@ impl Files {
                     *slot = image.map_or(Thumb::Failed, Thumb::Ready);
                 }
             }
+            Msg::Icon(key, side, icon) => self.file_icons.answer(key, side, icon),
             Msg::Measured(path, size) => {
                 // A folder that could not be read keeps any size known before.
                 match size {
@@ -1744,6 +1770,15 @@ impl Files {
         }
     }
 
+    /// The system's icon for the entry, `size` points square, or its glyph
+    /// at `glyph` points until that is read, or where there is none.
+    fn entry_picture(&self, e: &Entry, glyph: f32, size: f32, side: u32) -> Element<Msg> {
+        match self.file_icons.get(&e.path, e.dir, side) {
+            Some(image) => picture(image).width(size).height(size).into(),
+            None => icon(Self::entry_icon(e)).size(glyph).tone(if e.dir { Tone::Accent } else { Tone::Muted }).into(),
+        }
+    }
+
     fn row(&self, e: &Entry) -> Element<Msg> {
         let selected = self.selected.contains(&e.path);
         if let Some(Naming::Rename { from, name }) = &self.naming
@@ -1767,7 +1802,7 @@ impl Files {
             .spacing(12.0)
             .align(Align::Center)
             .width(Length::Fill)
-            .push(icon(Self::entry_icon(e)).size(if compact { 15.0 } else { 17.0 }).tone(if e.dir { Tone::Accent } else { Tone::Muted }))
+            .push(if compact { self.entry_picture(e, 15.0, 16.0, file_icons::LIST_SIDE) } else { self.entry_picture(e, 17.0, 20.0, file_icons::LIST_SIDE) })
             .push(if compact { name.role(TextRole::Caption) } else { name })
             .push(text(size).role(TextRole::Caption).tone(Tone::Muted).align(Align::End).width(90.0))
             .push(text(when).role(TextRole::Caption).tone(Tone::Muted).no_wrap().width(130.0))
@@ -1785,7 +1820,7 @@ impl Files {
             // play sign over it, so it is not taken for a picture.
             Some(Thumb::Ready(image)) if neo_desktop::fs::has_extension(&e.path, neo_desktop::fs::VIDEO_EXTENSIONS) => Element::new(VideoMark { picture: [picture(image).fit(Fit::Cover).width(108.0).height(84.0).into()], glyph: None }),
             Some(Thumb::Ready(image)) => picture(image).width(108.0).height(84.0).into(),
-            _ => icon(Self::entry_icon(e)).size(44.0).tone(if e.dir { Tone::Accent } else { Tone::Muted }).into(),
+            _ => self.entry_picture(e, 44.0, GRID_ICON, file_icons::GRID_SIDE),
         };
         let faded = if e.hidden() || self.cut.contains(&e.path) { Tone::Muted } else { Tone::Inherit };
         let content = column()
@@ -2021,6 +2056,38 @@ fn with_files<R>(h: &neo::testing::ReactiveHarness<FilesApp>, f: impl FnOnce(&Fi
     h.app().handle().files.with(f)
 }
 
+/// A folder of files of many kinds, for the pictures of their icons: with
+/// programs of the system's own copied in where it has them, so their
+/// own icons show.
+fn icon_samples(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir.join("Projects")).expect("create samples");
+    for (name, body) in [("Notes.txt", "notes"), ("Budget.csv", "a,b"), ("main.rs", "fn main() {}"), ("Report.pdf", "%PDF-1.4"), ("index.html", "<p>"), ("Song.mp3", ""), ("Backup.zip", ""), ("Slides.pptx", ""), ("Letter.docx", ""), ("setup.sh", "#!/bin/sh")] {
+        std::fs::write(dir.join(name), body).expect("write sample");
+    }
+    image::RgbaImage::from_fn(320, 200, |x, y| image::Rgba([(x % 255) as u8, (y % 255) as u8, 180, 255])).save(dir.join("Photo.png")).expect("write sample");
+    #[cfg(windows)]
+    for program in ["notepad.exe", "mspaint.exe", "regedit.exe"] {
+        let windir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+        for from in [windir.join(program), windir.join("System32").join(program)] {
+            if std::fs::copy(&from, dir.join(program)).is_ok() {
+                break;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for app in ["/System/Applications/Calculator.app", "/System/Applications/TextEdit.app"] {
+        // A link stands for the app: Finder shows an app's icon for it too.
+        let _ = std::os::unix::fs::symlink(app, dir.join(Path::new(app).file_name().expect("name")));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir.join("setup.sh"), std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::write(dir.join("Firefox.desktop"), "[Desktop Entry]\nName=Firefox\nIcon=firefox\nExec=firefox\nType=Application\n");
+    }
+}
+
 fn snapshots(dir: PathBuf) {
     std::fs::create_dir_all(&dir).expect("create snapshot dir");
 
@@ -2054,6 +2121,27 @@ fn snapshots(dir: PathBuf) {
     h.save_png(&path, 1.0).expect("write png");
     println!("wrote {}", path.display());
     let _ = std::fs::remove_dir_all(album);
+
+    // The system's own icons for files of many kinds, in the grid and the
+    // list, as Explorer, Finder and the Linux file managers show them.
+    let mixed = std::env::temp_dir().join(format!("neo-files-icons-{}", std::process::id()));
+    icon_samples(&mixed);
+    for (name, view, scheme) in [("files-icons-grid", ViewMode::Grid, neo_desktop::SchemePref::Dark), ("files-icons-list", ViewMode::List, neo_desktop::SchemePref::Light)] {
+        let mut h = harness(Files::new(mixed.clone()), scheme);
+        h.app_mut().send(Msg::View(view));
+        for _ in 0..400 {
+            if with_files(&h, |f| f.file_icons.settled() && f.thumbs.values().all(|t| *t != Thumb::Loading)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            h.advance(Duration::from_millis(25));
+        }
+        h.advance(Duration::from_millis(50));
+        let path = dir.join(format!("{name}.png"));
+        h.save_png(&path, 1.0).expect("write png");
+        println!("wrote {}", path.display());
+    }
+    let _ = std::fs::remove_dir_all(mixed);
 
     let root = std::path::absolute(".").expect("cwd");
     for (name, scheme) in [("files-light", neo_desktop::SchemePref::Light), ("files-dark", neo_desktop::SchemePref::Dark)] {
