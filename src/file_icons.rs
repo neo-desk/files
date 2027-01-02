@@ -97,7 +97,9 @@ impl Icons {
     /// let go, and those still waiting are not read. Kinds' icons are kept.
     pub fn moved(&mut self) {
         self.visit.fetch_add(1, Ordering::Relaxed);
-        self.kept.retain(|(key, _), _| !key.starts_with("path:"));
+        // A kind the system had no icon for is asked again: the file it
+        // was read from may have been one it couldn't read just then.
+        self.kept.retain(|(key, _), icon| !key.starts_with("path:") && *icon != Icon::None);
     }
 
     /// Whether every icon asked for has been answered.
@@ -136,7 +138,7 @@ mod tests {
         let mut icons = Icons::default();
         let _asked = icons.with_queue();
         let dir = std::env::temp_dir();
-        let (text, folder) = (dir.join("a.txt"), dir.join("Some folder"));
+        let (text, folder) = (dir.join("a.txt"), neo_desktop::fs::home_dir());
         icons.want(&text, false, LIST_SIDE);
         icons.want(&folder, true, LIST_SIDE);
         let image = Image::new(1, 1, vec![1, 2, 3, 255]);
@@ -148,7 +150,7 @@ mod tests {
         assert_eq!(icons.get(&folder, true, LIST_SIDE), None, "none: the glyph stands in");
         icons.moved();
         assert_eq!(icons.get(&text, false, LIST_SIDE), Some(&image), "kinds' icons are kept");
-        assert!(!icons.kept.contains_key(&(neo_desktop::icons::key(&folder, true), LIST_SIDE)));
+        assert!(!icons.kept.contains_key(&(neo_desktop::icons::key(&folder, true), LIST_SIDE)), "a kind with none is asked again");
         // An answer for something no longer wanted is dropped.
         icons.answer("path:/gone".into(), LIST_SIDE, Some(image));
         assert!(!icons.kept.contains_key(&("path:/gone".to_owned(), LIST_SIDE)));

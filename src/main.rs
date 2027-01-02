@@ -106,6 +106,9 @@ struct Files {
     /// Pictures waiting for the thumbnail worker, tagged with the folder
     /// visit they belong to.
     thumb_queue: Option<std::sync::mpsc::Sender<(u64, PathBuf)>>,
+    /// Documents waiting for the system to make their pictures, which can
+    /// take seconds each: a queue of their own, so pictures do not wait.
+    doc_queue: Option<std::sync::mpsc::Sender<(u64, PathBuf)>>,
     /// Counts folder visits, so the worker can skip work for a folder that
     /// is no longer shown.
     visit: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -599,6 +602,7 @@ impl Files {
             thumbs: Default::default(),
             file_icons: Default::default(),
             thumb_queue: None,
+            doc_queue: None,
             visit: Default::default(),
             sizes: Default::default(),
             measure_now: cfg!(test),
@@ -698,6 +702,10 @@ impl Files {
         let wanted: Vec<PathBuf> = self.visible().iter().take(MAX_ROWS).filter(|e| !e.dir && has_thumbnail(&e.path)).map(|e| e.path.clone()).filter(|p| !self.thumbs.contains_key(p)).collect();
         for path in wanted {
             self.thumbs.insert(path.clone(), Thumb::Loading);
+            let queue = match &self.doc_queue {
+                Some(docs) if neo_desktop::fs::has_extension(&path, DOCUMENT_EXTENSIONS) => docs,
+                _ => &queue,
+            };
             let _ = queue.send((visit, path));
         }
     }
@@ -1019,24 +1027,29 @@ impl Files {
         // The folder it started in, now that someone can hear of it.
         self.say("folder-shown", json!({ "path": self.dir }));
         self.proxy = Some(proxy.clone());
-        // One worker makes thumbnails, so a folder of photos does not swamp the machine.
-        let (tx, rx) = std::sync::mpsc::channel::<(u64, PathBuf)>();
-        let visit = self.visit.clone();
-        let thumbs = proxy.clone();
-        std::thread::spawn(move || {
-            let proxy = thumbs;
-            for (wanted_in, path) in rx {
-                // The folder has changed since this was asked for.
-                if visit.load(std::sync::atomic::Ordering::Relaxed) != wanted_in {
-                    continue;
+        // One worker makes thumbnails of pictures, so a folder of photos
+        // does not swamp the machine, and one asks the system for
+        // documents', which can be slow.
+        let worker = || {
+            let (tx, rx) = std::sync::mpsc::channel::<(u64, PathBuf)>();
+            let (visit, proxy) = (self.visit.clone(), proxy.clone());
+            std::thread::spawn(move || {
+                for (wanted_in, path) in rx {
+                    // The folder has changed since this was asked for.
+                    if visit.load(std::sync::atomic::Ordering::Relaxed) != wanted_in {
+                        continue;
+                    }
+                    let image = thumbnail(&path);
+                    if !proxy.send(Msg::Thumb(path, image)) {
+                        return;
+                    }
                 }
-                let image = thumbnail(&path);
-                if !proxy.send(Msg::Thumb(path, image)) {
-                    return;
-                }
-            }
-        });
-        self.thumb_queue = Some(tx);
+            });
+            tx
+        };
+        let (pictures, documents) = (worker(), worker());
+        self.thumb_queue = Some(pictures);
+        self.doc_queue = Some(documents);
         self.file_icons.start(proxy.clone(), Msg::Icon);
         self.request_thumbs();
         self.request_icons();
@@ -2157,7 +2170,7 @@ fn sample_pdf() -> Vec<u8> {
 fn icon_samples(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir.join("Projects")).expect("create samples");
-    for (name, body) in [("Notes.txt", "notes"), ("Budget.csv", "a,b"), ("main.rs", "fn main() {}"), ("index.html", "<p>"), ("Song.mp3", ""), ("Backup.zip", ""), ("Slides.pptx", ""), ("Letter.docx", ""), ("Quarterly report for the board, the final version.docx", ""), ("setup.sh", "#!/bin/sh")] {
+    for (name, body) in [("Notes.txt", "notes"), ("Budget.csv", "a,b"), ("main.rs", "fn main() {}"), ("index.html", "<p>"), ("Song.mp3", ""), ("Backup.zip", ""), ("Slides.pptx", ""), ("Letter.docx", ""), ("Quarterly report for the board.docx", ""), ("Minutes of the meeting with the landlord about the boiler, March.docx", ""), ("setup.sh", "#!/bin/sh")] {
         std::fs::write(dir.join(name), body).expect("write sample");
     }
     image::RgbaImage::from_fn(320, 200, |x, y| image::Rgba([(x % 255) as u8, (y % 255) as u8, 180, 255])).save(dir.join("Photo.png")).expect("write sample");
