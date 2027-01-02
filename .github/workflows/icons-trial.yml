@@ -1,0 +1,46 @@
+# Throwaway: tries the system icons on GitHub's Windows and Mac machines
+# and keeps the pictures on a branch. Never merged.
+name: Icons trial
+on:
+  push:
+    branches: [claude/files-icons-trial]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  trial:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        shell: bash
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: icons-trial-${{ matrix.os }}
+      - name: Toolkit icon tests
+        shell: bash
+        run: |
+          git clone --depth 1 --branch claude/files-icons https://github.com/neo-desk/toolkit ../toolkit
+          (cd ../toolkit && cargo test -p neo-desktop --lib icons -- --nocapture) 2>&1 | tee toolkit-tests.txt
+      - name: Files tests
+        shell: bash
+        run: cargo test 2>&1 | tee files-tests.txt
+      - name: Pictures
+        shell: bash
+        run: cargo run -- --snapshot snaps 2>&1 | tee snaps.txt
+      - name: Keep the pictures
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p keep && cp -r snaps keep/ 2>/dev/null || true
+          cp *.txt keep/ 2>/dev/null || true
+          cd keep
+          git init -q -b shots
+          git -c user.name=trial -c user.email=trial@invalid add -A
+          git -c user.name=trial -c user.email=trial@invalid commit -qm "Icons trial on ${{ matrix.os }} (${{ github.sha }})"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" shots:claude/files-icons-shots-${{ matrix.os }}
