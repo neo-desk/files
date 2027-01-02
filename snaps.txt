@@ -1,0 +1,34 @@
+warning: unused workspace dependency `armature-render`
+  --> Cargo.toml:59:1
+   |
+59 | armature-render = { git = "https://github.com/mcdearman/armature", rev = "720edff295863653667e0eab42b624fd60949c97" }
+   | ^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `armature-render`
+warning: unused workspace dependency `neo-term`
+  --> Cargo.toml:57:1
+   |
+57 | neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "eefc6fac11ad14488d9fd3c6c5a9b3c2d2d8813a" }
+   | ^^^^^^^^
+   |
+help: consider removing the workspace dependency `neo-term`
+warning: workspace (manifest) generated 2 warnings
+   Compiling neo-files v0.1.5 (D:\a\files\files)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 14.20s
+     Running `target\debug\neo-files.exe --snapshot snaps`
+wrote snaps\files-grid.png
+files: not listening for `neo`: Access is denied. (os error 5)
+wrote snaps\files-icons-grid.png
+files: not listening for `neo`: Access is denied. (os error 5)
+wrote snaps\files-icons-list.png
+files: not listening for `neo`: Access is denied. (os error 5)
+wrote snaps\files-icons-no-extensions.png
+files: not listening for `neo`: Access is denied. (os error 5)
+wrote snaps\files-light.png
+files: not listening for `neo`: Access is denied. (os error 5)
+wrote snaps\files-dark.png
+files: not listening for `neo`: Access is denied. (os error 5)
+wrote snaps\files-compress.png
+files: not listening for `neo`: Access is denied. (os error 5)
+wrote snaps\files-properties.png

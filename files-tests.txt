@@ -1,0 +1,80 @@
+warning: unused workspace dependency `armature-render`
+  --> Cargo.toml:59:1
+   |
+59 | armature-render = { git = "https://github.com/mcdearman/armature", rev = "720edff295863653667e0eab42b624fd60949c97" }
+   | ^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `armature-render`
+warning: unused workspace dependency `neo-term`
+  --> Cargo.toml:57:1
+   |
+57 | neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "eefc6fac11ad14488d9fd3c6c5a9b3c2d2d8813a" }
+   | ^^^^^^^^
+   |
+help: consider removing the workspace dependency `neo-term`
+warning: workspace (manifest) generated 2 warnings
+    Updating git repository `https://github.com/neo-desk/toolkit`
+   Compiling neo-theme v0.1.10 (https://github.com/neo-desk/toolkit?rev=eefc6fac11ad14488d9fd3c6c5a9b3c2d2d8813a#eefc6fac)
+   Compiling neo v0.1.10 (https://github.com/neo-desk/toolkit?rev=eefc6fac11ad14488d9fd3c6c5a9b3c2d2d8813a#eefc6fac)
+   Compiling neo-desktop v0.1.10 (https://github.com/neo-desk/toolkit?rev=eefc6fac11ad14488d9fd3c6c5a9b3c2d2d8813a#eefc6fac)
+   Compiling neo-files v0.1.5 (D:\a\files\files)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 21.04s
+     Running unittests src\main.rs (target\debug\build\neo-files/8e5bf6233e4d3a7b\out\neo_files-8e5bf6233e4d3a7b.exe)
+
+running 52 tests
+test archive::tests::archives_are_known_by_their_names ... ok
+test archive::tests::a_broken_archive_leaves_nothing_behind ... ok
+test clip::tests::a_copy_lands_beside_the_original_as_a_copy_and_elsewhere_under_its_name ... ok
+test clip::tests::a_cut_is_moved_and_one_that_cannot_be_done_does_nothing ... ok
+test archive::tests::a_file_compressed_on_its_own_comes_back ... ok
+test clip::tests::text_is_pasted_only_if_every_line_is_a_path_to_something_there ... ok
+test file_icons::tests::an_answer_is_kept_and_a_folder_change_lets_go_of_files_own_icons ... ok
+test file_icons::tests::files_of_one_kind_are_looked_up_once ... ok
+test clip::tests::two_of_one_name_cut_together_are_both_left_where_they_are ... ok
+test folders::tests::a_folder_is_the_sum_of_everything_under_it ... ok
+test folders::tests::a_real_video_gets_a_picture_and_keeps_it ... ignored
+test archive::tests::one_thing_comes_out_as_itself_beside_what_is_there ... ok
+test folders::tests::bookmarks_are_kept_in_order ... ok
+test folders::tests::whether_extensions_are_shown_is_kept ... ok
+test props::tests::a_files_and_a_folders_details_are_read ... ok
+test props::tests::kinds_are_named_in_words ... ok
+test props::tests::permissions_read_as_ls_writes_them ... ok
+test folders::tests::a_videos_picture_is_named_for_the_file_as_it_is_now ... ok
+test tests::a_folder_with_no_view_of_its_own_is_shown_as_the_settings_and_their_rules_say ... ok
+test archive::tests::every_format_comes_back_as_it_went_in ... ok
+test tests::a_real_video_thumbnail ... ignored
+test tests::a_restart_waits_for_what_is_being_copied_moved_or_archived ... ok
+test tests::a_right_click_selects_and_the_menu_acts_on_it ... ok
+test tests::a_typed_command_refuses_a_bad_argument_with_a_reason ... ok
+test folders::tests::a_count_can_be_given_up ... ok
+test tests::commands_with_arguments_go_to_a_path_and_set_the_view ... ok
+test tests::copy_cut_and_paste_by_the_keys_and_from_the_menus ... ok
+test tests::creates_and_renames ... ok
+test tests::documents_have_thumbnails_and_programs_do_not ... ok
+test tests::double_click_opens_folders_and_history_works ... ok
+test tests::dropping_on_a_folder_moves_and_from_outside_copies ... ok
+test tests::each_folder_comes_back_in_the_view_it_was_left_in ... ok
+test tests::every_command_says_its_types_and_what_it_does ... ok
+test tests::every_command_without_arguments_resolves ... ok
+test tests::extensions_are_hidden_as_explorer_hides_them_and_kept_where_they_say_nothing ... ok
+test tests::files_are_compressed_and_extracted_from_the_menu ... ok
+test tests::a_videos_thumbnail_is_marked_as_a_video ... ok
+test tests::folders_can_be_bookmarked_in_the_sidebar_and_kept ... ok
+test tests::hiding_extensions_leaves_renaming_the_whole_name_and_is_kept ... ok
+test tests::neotoolbox_can_ask_files_to_restart ... ok
+test tests::opening_a_window_does_not_wait_for_folders_to_be_added_up ... ok
+test tests::rejects_bad_names ... ok
+test tests::shift_and_command_clicks_select_several ... ok
+test tests::the_grid_fits_tiles_to_the_window_and_asks_for_thumbnails ... ok
+test tests::folders_show_how_much_they_hold_and_sort_by_it ... ok
+test tests::the_shown_query_answers_with_the_folder_and_what_is_selected ... ok
+test tests::tiles_are_fitted_to_the_width_the_window_says ... ok
+test tests::time_to_open_the_home_folder ... ignored
+test tests::a_file_asked_for_is_scrolled_into_view ... ok
+test tests::what_happens_to_the_folder_is_said ... ok
+test tests::the_menu_offers_properties_a_copy_of_the_path_and_a_duplicate ... ok
+test tests::a_menu_opened_over_the_list_leaves_it_scrolled_where_it_was ... ok
+
+test result: ok. 49 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 20.74s
+
